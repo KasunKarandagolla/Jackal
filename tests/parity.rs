@@ -1,0 +1,296 @@
+use jackal_collector::*;
+use std::collections::BTreeMap;
+const M: u64 = 1_700_000_040_000 / 60000 * 60000;
+fn spec(name: &str) -> Spec {
+    Spec {
+        symbol: name.into(),
+        price_scale: 2,
+        qty_scale: 3,
+        tick_units: 1,
+    }
+}
+fn event<'a>(a: u64, t: u64, p: &'a str, q: &'a str, sell: bool, symbol: &'a str) -> Trade<'a> {
+    Trade {
+        kind: "aggTrade",
+        symbol: symbol.into(),
+        id: a,
+        ts: t,
+        price: p,
+        qty: q,
+        buyer_maker: sell,
+        market: Some(1),
+    }
+}
+#[test]
+fn exact_decimal() {
+    assert_eq!(units("1.230000", 3).unwrap(), 1230);
+    for s in ["1.0001", "-1", "1e4", "nan", "1.", "18446744073709551616"] {
+        assert!(units(s, 3).is_err(), "{s}");
+    }
+}
+#[test]
+fn discover_and_partition() {
+    let str_spec = r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","contractType":"PERPETUAL","quoteAsset":"USDT","marginAsset":"USDT","quantityPrecision":3,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.0100"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},{"symbol":"币安USDT","status":"TRADING","contractType":"PERPETUAL","quoteAsset":"USDT","marginAsset":"USDT","quantityPrecision":3,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]}]}"#;
+    let s = discover(str_spec.as_bytes()).unwrap();
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0], spec("BTCUSDT"));
+    assert_eq!(s[1], spec("币安USDT"));
+    let count = (0..520)
+        .filter(|i| shard_for(&format!("S{i}USDT")) == 0)
+        .count();
+    assert_eq!(count, 264);
+}
+#[test]
+fn reference_python_values() {
+    let mut a = Accumulator::new(vec![spec("BTCUSDT")], 100, 100).unwrap();
+    a.connected(M - 1);
+    a.trade(
+        &event(1, M + 10, "100.00", "0.125", false, "BTCUSDT"),
+        M + 11,
+    )
+    .unwrap();
+    a.trade(
+        &event(2, M + 20, "100.01", "0.250", true, "BTCUSDT"),
+        M + 21,
+    )
+    .unwrap();
+    a.trade(
+        &event(3, M + 30, "100.00", "0.125", false, "BTCUSDT"),
+        M + 31,
+    )
+    .unwrap();
+    a.trade(
+        &event(3, M + 30, "100.00", "0.125", false, "BTCUSDT"),
+        M + 31,
+    )
+    .unwrap();
+    assert!(a.seal(M + 60000, false).is_empty());
+    let group = a.seal(M + 65000, false);
+    let r = &group[&M][0];
+    assert_eq!((r.buy, r.sell, r.quote, r.count), (250, 250, 5000250, 3));
+    assert_eq!(r.levels, vec![(10000, 250, 0, 2), (10001, 0, 250, 1)]);
+    assert_eq!(r.quality, "partial");
+    assert_eq!(a.bins, 0);
+    assert_eq!(a.counts.duplicate_or_out_of_order, 1);
+    a.trade(
+        &event(4, M + 60001, "100.00", "0.125", false, "BTCUSDT"),
+        M + 65001,
+    )
+    .unwrap();
+    let g = a.seal(M + 125000, false);
+    assert_eq!(g[&(M + 60000)][0].quality, "observed_contiguous");
+}
+#[test]
+fn gaps_and_late() {
+    let mut a = Accumulator::new(vec![spec("BTCUSDT")], 100, 100).unwrap();
+    a.connected(M - 1);
+    for id in [1, 4, 3] {
+        a.trade(&event(id, M + 10, "100", "0.125", false, "BTCUSDT"), M + 11)
+            .unwrap();
+    }
+    assert_eq!(a.counts.missing_id_count, 2);
+    assert_eq!(a.counts.out_of_order, 1);
+    assert_eq!(a.seal(M + 65000, false)[&M][0].quality, "partial");
+    a.trade(
+        &event(5, M + 10, "100", "0.125", false, "BTCUSDT"),
+        M + 65001,
+    )
+    .unwrap();
+    assert_eq!(a.counts.late_after_seal, 1);
+}
+#[test]
+fn cap_no_silent_truncation() {
+    let mut a = Accumulator::new(vec![spec("BTCUSDT")], 1, 10).unwrap();
+    a.connected(M - 1);
+    a.trade(&event(1, M + 10, "100", "0.125", false, "BTCUSDT"), M + 11)
+        .unwrap();
+    assert!(a
+        .trade(
+            &event(2, M + 11, "100.01", "0.125", false, "BTCUSDT"),
+            M + 12
+        )
+        .is_err());
+    let row = &a.seal(M + 65000, false)[&M][0];
+    assert_eq!(row.quality, "partial");
+    assert_eq!(row.buy, 125);
+    assert_eq!(a.counts.capacity_exceeded, 1);
+}
+#[test]
+fn disconnect_marks_partial() {
+    let mut a = Accumulator::new(vec![spec("BTCUSDT")], 100, 100).unwrap();
+    a.connected(M - 1);
+    a.trade(&event(1, M + 10, "100", "0.125", false, "BTCUSDT"), M + 11)
+        .unwrap();
+    a.seal(M + 65000, false);
+    a.trade(
+        &event(2, M + 60010, "100", "0.125", false, "BTCUSDT"),
+        M + 65001,
+    )
+    .unwrap();
+    a.disconnected();
+    a.connected(M + 65002);
+    assert_eq!(
+        a.seal(M + 125000, false)[&(M + 60000)][0].quality,
+        "partial"
+    );
+}
+#[test]
+fn wrong_market_off_tick() {
+    let mut s = spec("BTCUSDT");
+    s.tick_units = 5;
+    let mut a = Accumulator::new(vec![s], 100, 100).unwrap();
+    a.connected(M - 1);
+    let mut t = event(1, M + 1, "100.00", "0.125", false, "BTCUSDT");
+    t.market = Some(2);
+    assert!(a.trade(&t, M + 2).is_err());
+    t.market = Some(1);
+    t.price = "100.01";
+    assert!(a.trade(&t, M + 2).is_err());
+    assert_eq!(a.counts.processed, 0);
+}
+#[test]
+fn profile_ties_and_voids() {
+    let m = BTreeMap::from([
+        (
+            90,
+            Level {
+                buy: 20,
+                sell: 0,
+                count: 1,
+            },
+        ),
+        (
+            100,
+            Level {
+                buy: 40,
+                sell: 0,
+                count: 1,
+            },
+        ),
+        (
+            120,
+            Level {
+                buy: 20,
+                sell: 0,
+                count: 1,
+            },
+        ),
+    ]);
+    assert_eq!(
+        profile(&m, 70).unwrap(),
+        Profile {
+            poc: 100,
+            val: 90,
+            vah: 100,
+            captured: 60,
+            total: 80
+        }
+    );
+}
+#[test]
+fn profile_fraction_and_validation() {
+    let mut a = Accumulator::new(vec![spec("BTCUSDT")], 100, 100).unwrap();
+    a.connected(M - 1);
+    a.trade(&event(1, M + 1, "100", "0.125", false, "BTCUSDT"), M + 2)
+        .unwrap();
+    a.trade(&event(2, M + 2, "102", "0.125", true, "BTCUSDT"), M + 3)
+        .unwrap();
+    let mut g = a.seal(M + 65000, false).remove(&M).unwrap();
+    let v = summarize(&g, M, M + 60000).unwrap();
+    assert_eq!(v["observed_cvd_units"], serde_json::json!(0));
+    assert_eq!(
+        v["vwap_price_units_fraction"]["numerator"],
+        serde_json::json!(2525000)
+    );
+    assert_eq!(
+        v["vwap_price_units_fraction"]["denominator"],
+        serde_json::json!(250)
+    );
+    assert_eq!(v["quality"], "partial");
+    g[0].buy += 1;
+    assert!(summarize(&g, M, M + 60000).is_err());
+}
+#[test]
+fn full_universe_synthetic_replay() {
+    let specs: Vec<_> = (0..520).map(|i| spec(&format!("S{i}USDT"))).collect();
+    let start = std::time::Instant::now();
+    for shard in 0..2 {
+        let local: Vec<_> = specs
+            .iter()
+            .filter(|s| shard_for(&s.symbol) == shard)
+            .cloned()
+            .collect();
+        let mut a = Accumulator::new(local.clone(), 100000, 5000).unwrap();
+        a.connected(M - 1);
+        for k in 1..=400 {
+            let p = format!("{}.01", 100 + k % 50);
+            for s in &local {
+                a.trade(
+                    &event(k, M + k * 100, &p, "0.125", k % 2 == 1, &s.symbol),
+                    M + k * 100 + 2,
+                )
+                .unwrap();
+            }
+        }
+        let g = a.seal(M + 65000, false);
+        let rows = &g[&M];
+        assert_eq!(rows.len(), local.len());
+        assert_eq!(
+            rows.iter().map(|r| r.count).sum::<u64>(),
+            local.len() as u64 * 400
+        );
+        assert_eq!(a.peak_bins, 50 * local.len());
+        assert!(rows
+            .iter()
+            .all(|r| r.buy == 25000 && r.sell == 25000 && r.levels.len() == 50));
+        println!(
+            "shard {shard}: symbols={} events={} peak_bins={}",
+            local.len(),
+            a.counts.processed,
+            a.peak_bins
+        );
+    }
+    println!(
+        "520-symbol/208000-event core replay elapsed {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn escaped_unicode_symbol() {
+    let t:Trade=serde_json::from_str(r#"{"e":"aggTrade","s":"\u5e01\u5b89USDT","a":1,"T":1700000000000,"p":"1.00","q":"0.125","m":false}"#).unwrap();
+    assert_eq!(t.symbol, "币安USDT");
+}
+#[test]
+fn replay_python_generated_evidence() {
+    let f: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/python_parity.json")).unwrap();
+    let mut a = Accumulator::new(vec![spec("BTCUSDT"), spec("ETHUSDT")], 100000, 5000).unwrap();
+    let mut got: Vec<Row> = Vec::new();
+    for op in f["operations"].as_array().unwrap() {
+        if let Some(t) = op.get("connect") {
+            a.connected(t.as_u64().unwrap());
+        } else if op.get("disconnect").is_some() {
+            a.disconnected();
+        } else if let Some(t) = op.get("trade") {
+            let text = t.to_string();
+            let t: Trade = serde_json::from_str(&text).unwrap();
+            a.trade(&t, op["recv_ms"].as_u64().unwrap()).unwrap();
+        } else {
+            for (_, mut rows) in a.seal(
+                op["seal"].as_u64().unwrap(),
+                op["finish"].as_bool().unwrap(),
+            ) {
+                got.append(&mut rows);
+            }
+        }
+    }
+    let mut expected: Vec<Row> = serde_json::from_value(f["expected"].clone()).unwrap();
+    expected.sort_by_key(|r| (r.minute_ms, r.symbol.clone()));
+    got.sort_by_key(|r| (r.minute_ms, r.symbol.clone()));
+    assert_eq!(got, expected);
+    let counts = serde_json::to_value(&a.counts).unwrap();
+    for (k, v) in f["metrics"].as_object().unwrap() {
+        assert_eq!(counts[k], *v, "{k}");
+    }
+}

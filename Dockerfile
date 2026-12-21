@@ -1,9 +1,15 @@
-FROM python:3.12-slim
+FROM rust:1.92.0-bookworm AS builder
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY tests ./tests
+COPY fixtures ./fixtures
+RUN cargo test --locked --release && cargo build --locked --release --bin jackal-collector
+FROM debian:bookworm-slim
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt && mkdir -p /data && chown 65534:65534 /data
-COPY loadtest.py ./
+RUN mkdir -p /data && chown 65534:65534 /data
+COPY --from=builder /build/target/release/jackal-collector /app/jackal-collector
 USER 65534:65534
-ENV PORT=8080 PYTHONUNBUFFERED=1 DATA_DIR=/data
+ENV PORT=8080 DATA_DIR=/data
 EXPOSE 8080
-CMD ["python", "loadtest.py"]
+CMD ["/app/jackal-collector"]

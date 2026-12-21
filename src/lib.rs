@@ -1,0 +1,671 @@
+//! Exact USD-M aggregate trade aggregation. No order or account APIs.
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
+
+pub const MINUTE: u64 = 60_000;
+const GRACE: u64 = 5_000;
+pub const LAG_BOUNDS: [u64; 8] = [100, 250, 500, 1000, 2000, 5000, 10000, 30000];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Spec {
+    pub symbol: String,
+    pub price_scale: u32,
+    pub qty_scale: u32,
+    pub tick_units: u64,
+}
+
+pub fn units(value: &str, scale: u32) -> Result<u64> {
+    ensure!(scale <= 16 && value.len() <= 40, "decimal bounds");
+    let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
+    ensure!(
+        !whole.is_empty() && whole.bytes().all(|x| x.is_ascii_digit()),
+        "invalid whole"
+    );
+    ensure!(!value.contains('.') || !frac.is_empty(), "empty fraction");
+    ensure!(frac.bytes().all(|x| x.is_ascii_digit()), "invalid fraction");
+    let mut n = 0u64;
+    for digit in whole.bytes() {
+        n = n
+            .checked_mul(10)
+            .and_then(|x| x.checked_add((digit - b'0') as u64))
+            .context("units overflow")?;
+    }
+    for i in 0..scale as usize {
+        let d = frac.as_bytes().get(i).copied().unwrap_or(b'0');
+        n = n
+            .checked_mul(10)
+            .and_then(|x| x.checked_add((d - b'0') as u64))
+            .context("units overflow")?;
+    }
+    ensure!(
+        frac.as_bytes()
+            .get(scale as usize..)
+            .unwrap_or(&[])
+            .iter()
+            .all(|x| *x == b'0'),
+        "precision loss"
+    );
+    Ok(n)
+}
+
+fn scale(s: &str) -> Result<u32> {
+    let fraction = s.split_once('.').map(|(_, f)| f).unwrap_or("");
+    let n = fraction.trim_end_matches('0').len() as u32;
+    ensure!(n <= 16 && units(s, n)? > 0, "nonpositive precision");
+    Ok(n)
+}
+
+#[derive(Deserialize)]
+struct ExchangeInfo {
+    symbols: Vec<Contract>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Contract {
+    symbol: String,
+    status: String,
+    contract_type: String,
+    quote_asset: String,
+    margin_asset: String,
+    quantity_precision: u32,
+    filters: Vec<Filter>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Filter {
+    filter_type: String,
+    tick_size: Option<String>,
+    step_size: Option<String>,
+}
+
+pub fn discover(body: &[u8]) -> Result<Vec<Spec>> {
+    let info: ExchangeInfo = serde_json::from_slice(body)?;
+    let mut map = BTreeMap::new();
+    for s in info.symbols {
+        if s.status != "TRADING"
+            || s.contract_type != "PERPETUAL"
+            || s.quote_asset != "USDT"
+            || s.margin_asset != "USDT"
+        {
+            continue;
+        }
+        ensure!(
+            !s.symbol.is_empty()
+                && s.symbol.chars().count() <= 64
+                && s.symbol
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-'),
+            "unsupported contract symbol"
+        );
+        let tick = s
+            .filters
+            .iter()
+            .find(|f| f.filter_type == "PRICE_FILTER")
+            .and_then(|f| f.tick_size.as_deref())
+            .context("price filter")?;
+        let step = s
+            .filters
+            .iter()
+            .find(|f| f.filter_type == "LOT_SIZE")
+            .and_then(|f| f.step_size.as_deref())
+            .context("lot filter")?;
+        let ps = scale(tick)?;
+        let qs = scale(step)?.max(s.quantity_precision);
+        ensure!(qs <= 16, "quantity scale");
+        let spec = Spec {
+            symbol: s.symbol.clone(),
+            price_scale: ps,
+            qty_scale: qs,
+            tick_units: units(tick, ps)?,
+        };
+        ensure!(map.insert(s.symbol, spec).is_none(), "duplicate symbol");
+    }
+    ensure!(!map.is_empty(), "empty market");
+    Ok(map.into_values().collect())
+}
+
+/// Stable shard membership under relisting; compare full universe hash on both hosts.
+pub fn shard_for(symbol: &str) -> usize {
+    (Sha256::digest(symbol.as_bytes())[7] & 1) as usize
+}
+pub fn manifest_hash(s: &[Spec]) -> Result<String> {
+    // Compatible with Python compact sorted manifest for ASCII symbols only is NOT assumed.
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(s)?)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Trade<'a> {
+    #[serde(rename = "e")]
+    pub kind: &'a str,
+    #[serde(rename = "s", borrow)]
+    pub symbol: Cow<'a, str>,
+    #[serde(rename = "a")]
+    pub id: u64,
+    #[serde(rename = "T")]
+    pub ts: u64,
+    #[serde(rename = "p")]
+    pub price: &'a str,
+    #[serde(rename = "q")]
+    pub qty: &'a str,
+    #[serde(rename = "m")]
+    pub buyer_maker: bool,
+    #[serde(rename = "st", default)]
+    pub market: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Level {
+    pub buy: u128,
+    pub sell: u128,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Row {
+    pub symbol: String,
+    pub minute_ms: u64,
+    pub price_scale: u32,
+    pub qty_scale: u32,
+    pub tick_units: u64,
+    pub open: u64,
+    pub high: u64,
+    pub low: u64,
+    pub close: u64,
+    pub open_ms: u64,
+    pub close_ms: u64,
+    pub buy: u128,
+    pub sell: u128,
+    pub quote: u128,
+    pub count: u64,
+    pub first_id: u64,
+    pub last_id: u64,
+    pub quality: String,
+    pub levels: Vec<(u64, u128, u128, u64)>,
+}
+struct Bucket {
+    open: u64,
+    high: u64,
+    low: u64,
+    close: u64,
+    open_ms: u64,
+    close_ms: u64,
+    buy: u128,
+    sell: u128,
+    quote: u128,
+    count: u64,
+    first_id: u64,
+    last_id: u64,
+    partial: bool,
+    levels: BTreeMap<u64, Level>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Counters {
+    pub processed: u64,
+    pub accepted_ids: u64,
+    pub duplicate_or_out_of_order: u64,
+    pub out_of_order: u64,
+    pub missing_id_count: u64,
+    pub gap_events: u64,
+    pub late_after_seal: u64,
+    pub pre_ack_frames: u64,
+    pub reconnects: u64,
+    pub capacity_exceeded: u64,
+    pub sealed_partial: u64,
+    pub sealed_observed_contiguous: u64,
+}
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct SymbolState {
+    pub last_id: Option<u64>,
+    pub last_seen_ms: Option<u64>,
+    pub gap_events: u64,
+    #[serde(skip)]
+    epoch: Option<u64>,
+}
+
+pub struct Accumulator {
+    pub specs: Vec<Spec>,
+    index: HashMap<String, usize>,
+    active: BTreeMap<(usize, u64), Bucket>,
+    pub symbols: Vec<SymbolState>,
+    pub counts: Counters,
+    pub bins: usize,
+    pub peak_bins: usize,
+    pub peak_lag: u64,
+    pub lag_hist: [u64; 9],
+    per_symbol_cap: usize,
+    global_cap: usize,
+    sealed_before: u64,
+    epoch: u64,
+    ready_ms: Option<u64>,
+}
+fn add(a: u128, b: u128) -> Result<u128> {
+    a.checked_add(b).context("accumulator overflow")
+}
+impl Accumulator {
+    pub fn new(specs: Vec<Spec>, global_cap: usize, per_symbol_cap: usize) -> Result<Self> {
+        let mut index = HashMap::with_capacity(specs.len());
+        for (i, s) in specs.iter().enumerate() {
+            ensure!(
+                s.tick_units > 0 && s.price_scale <= 16 && s.qty_scale <= 16,
+                "invalid spec"
+            );
+            ensure!(
+                index.insert(s.symbol.clone(), i).is_none(),
+                "duplicate spec"
+            );
+        }
+        let n = specs.len();
+        Ok(Self {
+            specs,
+            index,
+            active: BTreeMap::new(),
+            symbols: vec![SymbolState::default(); n],
+            counts: Counters::default(),
+            bins: 0,
+            peak_bins: 0,
+            peak_lag: 0,
+            lag_hist: [0; 9],
+            per_symbol_cap,
+            global_cap,
+            sealed_before: 0,
+            epoch: 0,
+            ready_ms: None,
+        })
+    }
+    pub fn connected(&mut self, ms: u64) {
+        self.ready_ms = Some(ms);
+    }
+    pub fn disconnected(&mut self) {
+        self.ready_ms = None;
+        self.epoch += 1;
+        for b in self.active.values_mut() {
+            b.partial = true;
+        }
+    }
+    fn partial_symbol(&mut self, i: usize) {
+        for ((_, _), b) in self.active.range_mut((i, 0)..=(i, u64::MAX)) {
+            b.partial = true;
+        }
+    }
+    pub fn trade(&mut self, t: &Trade<'_>, recv: u64) -> Result<()> {
+        ensure!(
+            t.kind == "aggTrade" && t.market.unwrap_or(1) == 1,
+            "unexpected market/event"
+        );
+        let i = *self
+            .index
+            .get(t.symbol.as_ref())
+            .context("unexpected symbol")?;
+        ensure!(
+            t.ts > 0 && t.ts <= recv.saturating_add(5000),
+            "invalid event time"
+        );
+        let old = self.symbols[i].last_id;
+        if let Some(a) = old {
+            if t.id <= a {
+                self.counts.duplicate_or_out_of_order += 1;
+                if t.id < a {
+                    self.counts.out_of_order += 1;
+                    self.symbols[i].gap_events += 1;
+                    self.partial_symbol(i);
+                }
+                return Ok(());
+            }
+        }
+        let gap = old.is_some_and(|a| t.id - a > 1);
+        if gap {
+            self.counts.gap_events += 1;
+            self.counts.missing_id_count += t.id - old.unwrap() - 1;
+            self.symbols[i].gap_events += 1;
+            self.partial_symbol(i);
+        }
+        let minute = t.ts / MINUTE * MINUTE;
+        if minute < self.sealed_before {
+            self.counts.late_after_seal += 1;
+            self.symbols[i].gap_events += 1;
+            self.symbols[i].last_id = Some(t.id);
+            self.symbols[i].last_seen_ms = Some(recv);
+            self.counts.accepted_ids += 1;
+            self.partial_symbol(i);
+            return Ok(());
+        }
+        let spec = &self.specs[i];
+        let p = units(t.price, spec.price_scale)?;
+        let q = units(t.qty, spec.qty_scale)? as u128;
+        ensure!(
+            p > 0 && q > 0 && p % spec.tick_units == 0,
+            "invalid or off-tick trade"
+        );
+        let key = (i, minute);
+        let first = self.symbols[i].epoch != Some(self.epoch);
+        let partial = first || gap || self.ready_ms.is_none_or(|ms| minute < ms);
+        let b = self.active.entry(key).or_insert_with(|| Bucket {
+            open: p,
+            high: p,
+            low: p,
+            close: p,
+            open_ms: t.ts,
+            close_ms: t.ts,
+            buy: 0,
+            sell: 0,
+            quote: 0,
+            count: 0,
+            first_id: t.id,
+            last_id: t.id,
+            partial,
+            levels: BTreeMap::new(),
+        });
+        if gap {
+            b.partial = true;
+        }
+        let new = !b.levels.contains_key(&p);
+        if new && (b.levels.len() >= self.per_symbol_cap || self.bins >= self.global_cap) {
+            self.counts.capacity_exceeded += 1;
+            b.partial = true;
+            bail!("price-level capacity exceeded");
+        }
+        // Calculate every fallible arithmetic value before mutating totals.
+        let prev = b.levels.get(&p).copied().unwrap_or_default();
+        let (buy, sell, level_buy, level_sell) = if t.buyer_maker {
+            (b.buy, add(b.sell, q)?, prev.buy, add(prev.sell, q)?)
+        } else {
+            (add(b.buy, q)?, b.sell, add(prev.buy, q)?, prev.sell)
+        };
+        let quote = add(
+            b.quote,
+            (p as u128).checked_mul(q).context("notional overflow")?,
+        )?;
+        let count = b.count.checked_add(1).context("count overflow")?;
+        let level_count = prev.count.checked_add(1).context("level count overflow")?;
+        b.levels.insert(
+            p,
+            Level {
+                buy: level_buy,
+                sell: level_sell,
+                count: level_count,
+            },
+        );
+        if new {
+            self.bins += 1;
+            self.peak_bins = self.peak_bins.max(self.bins);
+        }
+        b.buy = buy;
+        b.sell = sell;
+        b.quote = quote;
+        b.count = count;
+        if t.ts < b.open_ms {
+            b.open = p;
+            b.open_ms = t.ts;
+        }
+        if t.ts >= b.close_ms {
+            b.close = p;
+            b.close_ms = t.ts;
+        }
+        b.high = b.high.max(p);
+        b.low = b.low.min(p);
+        b.last_id = t.id;
+        self.symbols[i].last_id = Some(t.id);
+        self.symbols[i].last_seen_ms = Some(recv);
+        self.symbols[i].epoch = Some(self.epoch);
+        self.counts.accepted_ids += 1;
+        self.counts.processed += 1;
+        let lag = recv.saturating_sub(t.ts);
+        self.peak_lag = self.peak_lag.max(lag);
+        let j = LAG_BOUNDS
+            .iter()
+            .position(|x| lag <= *x)
+            .unwrap_or(LAG_BOUNDS.len());
+        self.lag_hist[j] += 1;
+        Ok(())
+    }
+    pub fn seal(&mut self, stamp: u64, finish: bool) -> BTreeMap<u64, Vec<Row>> {
+        let boundary = stamp.saturating_sub(GRACE) / MINUTE * MINUTE;
+        self.sealed_before = self.sealed_before.max(boundary);
+        let keys: Vec<_> = self
+            .active
+            .keys()
+            .filter(|(_, m)| finish || *m < boundary)
+            .copied()
+            .collect();
+        let mut groups: BTreeMap<u64, Vec<Row>> = BTreeMap::new();
+        for key @ (i, minute) in keys {
+            let b = self.active.remove(&key).expect("key from active");
+            let spec = &self.specs[i];
+            self.bins -= b.levels.len();
+            let partial = b.partial || (finish && minute >= boundary);
+            let quality = if partial {
+                self.counts.sealed_partial += 1;
+                "partial"
+            } else {
+                self.counts.sealed_observed_contiguous += 1;
+                "observed_contiguous"
+            };
+            let row = Row {
+                symbol: spec.symbol.clone(),
+                minute_ms: minute,
+                price_scale: spec.price_scale,
+                qty_scale: spec.qty_scale,
+                tick_units: spec.tick_units,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+                open_ms: b.open_ms,
+                close_ms: b.close_ms,
+                buy: b.buy,
+                sell: b.sell,
+                quote: b.quote,
+                count: b.count,
+                first_id: b.first_id,
+                last_id: b.last_id,
+                quality: quality.into(),
+                levels: b
+                    .levels
+                    .into_iter()
+                    .map(|(p, l)| (p, l.buy, l.sell, l.count))
+                    .collect(),
+            };
+            groups.entry(minute).or_default().push(row);
+        }
+        groups
+    }
+    pub fn observed(&self) -> usize {
+        self.symbols.iter().filter(|s| s.last_id.is_some()).count()
+    }
+    pub fn p95(&self) -> Option<u64> {
+        let n = self.lag_hist.iter().sum::<u64>();
+        if n == 0 {
+            return None;
+        }
+        let mut count = 0u64;
+        for (i, v) in self.lag_hist.iter().enumerate() {
+            count += v;
+            if (count as u128) * 100 >= (n as u128) * 95 {
+                return LAG_BOUNDS.get(i).copied().or(Some(30001));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Profile {
+    pub poc: u64,
+    pub val: u64,
+    pub vah: u64,
+    pub captured: u128,
+    pub total: u128,
+}
+/// Value area expands across adjacent *occupied* bins, choosing greater volume,
+/// ties choose lower price. Span includes any intervening zero-volume ticks.
+/// No claim of matching a vendor's convention.
+pub fn profile(levels: &BTreeMap<u64, Level>, percent: u32) -> Result<Profile> {
+    ensure!(
+        percent > 0 && percent <= 100 && !levels.is_empty(),
+        "invalid profile"
+    );
+    let mut bins = Vec::new();
+    let mut total = 0u128;
+    for (p, l) in levels {
+        let volume = add(l.buy, l.sell)?;
+        if volume > 0 {
+            bins.push((*p, volume));
+            total = add(total, volume)?;
+        }
+    }
+    ensure!(total > 0, "empty volume");
+    let mut poc = 0usize;
+    for i in 1..bins.len() {
+        if bins[i].1 > bins[poc].1 {
+            poc = i;
+        }
+    }
+    let goal = total
+        .checked_mul(percent as u128)
+        .and_then(|x| x.checked_add(99))
+        .context("target overflow")?
+        / 100;
+    let (mut lo, mut hi) = (poc, poc);
+    let mut captured = bins[poc].1;
+    while captured < goal {
+        let left = lo.checked_sub(1).map(|i| bins[i].1);
+        let right = bins.get(hi + 1).map(|x| x.1);
+        match (left, right) {
+            (Some(l), Some(r)) if l >= r => {
+                lo -= 1;
+                captured = add(captured, l)?;
+            }
+            (Some(_), Some(r)) | (None, Some(r)) => {
+                hi += 1;
+                captured = add(captured, r)?;
+            }
+            (Some(l), None) => {
+                lo -= 1;
+                captured = add(captured, l)?;
+            }
+            (None, None) => return Err(anyhow!("profile expansion failed")),
+        }
+    }
+    Ok(Profile {
+        poc: bins[poc].0,
+        val: bins[lo].0,
+        vah: bins[hi].0,
+        captured,
+        total,
+    })
+}
+
+/// Validate retained rows and aggregate a contiguous time window. A gap/partial
+/// row leaves quality partial; never claim reconciliation from IDs alone.
+pub fn summarize(rows: &[Row], start: u64, end: u64) -> Result<serde_json::Value> {
+    ensure!(
+        end > start && start % MINUTE == 0 && end % MINUTE == 0,
+        "invalid bounds"
+    );
+    ensure!(!rows.is_empty(), "no rows");
+    let first = &rows[0];
+    let mut seen = BTreeMap::new();
+    let mut levels: BTreeMap<u64, Level> = BTreeMap::new();
+    let (mut buy, mut sell, mut quote) = (0u128, 0u128, 0u128);
+    let mut qualified = true;
+    for r in rows {
+        ensure!(
+            r.symbol == first.symbol
+                && r.price_scale == first.price_scale
+                && r.qty_scale == first.qty_scale
+                && r.tick_units == first.tick_units,
+            "mixed contract/grid"
+        );
+        ensure!(
+            r.minute_ms >= start
+                && r.minute_ms < end
+                && r.minute_ms % MINUTE == 0
+                && seen.insert(r.minute_ms, r).is_none(),
+            "invalid or duplicate minute"
+        );
+        ensure!(
+            r.tick_units > 0 && r.first_id <= r.last_id && r.count > 0,
+            "invalid row"
+        );
+        let (mut rb, mut rs, mut rq, mut rc) = (0u128, 0u128, 0u128, 0u64);
+        let mut last = 0;
+        for &(p, b, s, n) in &r.levels {
+            ensure!(
+                p > last && p % r.tick_units == 0 && n > 0 && add(b, s)? > 0,
+                "bad level"
+            );
+            last = p;
+            rb = add(rb, b)?;
+            rs = add(rs, s)?;
+            rq = add(
+                rq,
+                (p as u128)
+                    .checked_mul(add(b, s)?)
+                    .context("quote overflow")?,
+            )?;
+            rc = rc.checked_add(n).context("count overflow")?;
+            let l = levels.entry(p).or_default();
+            l.buy = add(l.buy, b)?;
+            l.sell = add(l.sell, s)?;
+            l.count = l.count.checked_add(n).context("count overflow")?;
+        }
+        ensure!(
+            (rb, rs, rq, rc) == (r.buy, r.sell, r.quote, r.count),
+            "row not conserved"
+        );
+        ensure!(
+            r.levels.first().is_some_and(|l| l.0 == r.low)
+                && r.levels.last().is_some_and(|l| l.0 == r.high)
+                && r.levels.iter().any(|l| l.0 == r.open)
+                && r.levels.iter().any(|l| l.0 == r.close)
+                && r.open_ms >= r.minute_ms
+                && r.close_ms >= r.open_ms
+                && r.close_ms < r.minute_ms.saturating_add(MINUTE),
+            "invalid OHLC evidence"
+        );
+        buy = add(buy, r.buy)?;
+        sell = add(sell, r.sell)?;
+        quote = add(quote, r.quote)?;
+        qualified &= r.quality == "observed_contiguous";
+    }
+    qualified &= seen.len() as u64 == (end - start) / MINUTE;
+    let open = seen.first_key_value().context("empty minutes")?.1.open;
+    let close = seen.last_key_value().context("empty minutes")?.1.close;
+    let mut prev: Option<u64> = None;
+    let mut cvd = Vec::new();
+    let mut cum = 0i128;
+    for (minute, r) in seen {
+        if let Some(p) = prev {
+            qualified &= p.checked_add(1) == Some(r.first_id);
+        }
+        prev = Some(r.last_id);
+        let delta = i128::try_from(r.buy)?
+            .checked_sub(i128::try_from(r.sell)?)
+            .context("delta overflow")?;
+        cum = cum.checked_add(delta).context("CVD overflow")?;
+        cvd.push(serde_json::json!({"minute_ms":minute,"delta_units":delta,"observed_cumulative_units":cum,
+            "open":r.open,"high":r.high,"low":r.low,"close":r.close,"observed_quality":r.quality}));
+    }
+    let total = add(buy, sell)?;
+    let p = profile(&levels, 70)?;
+    let (low, low_flow) = levels.first_key_value().context("empty levels")?;
+    let (high, high_flow) = levels.last_key_value().context("empty levels")?;
+    Ok(serde_json::json!({
+        "schema":"jackal-rust-profile-v1","symbol":first.symbol,"start_ms":start,"end_ms":end,
+        "quality":if qualified{"observed_contiguous_not_reconciled"}else{"partial"},
+        "price_scale":first.price_scale,"qty_scale":first.qty_scale,"tick_units":first.tick_units,
+        "buy_units":buy,"sell_units":sell,"observed_cvd_units":cum,"cvd":cvd,
+        "vwap_price_units_fraction":{"numerator":quote,"denominator":total},
+        "price_flow_evidence":{"open":open,"close":close,"low":low,"high":high,
+            "signed_price_progress_units":(close as i128)-(open as i128),"low_executed_flow":low_flow,"high_executed_flow":high_flow,
+            "interpretation":"not_confirmed_absorption_or_exhaustion"},
+        "profile":p,"value_area_method":"70pct_occupied_bin_expansion_lower_tie",
+        "footprint":levels,"production_routable":false
+    }))
+}

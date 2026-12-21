@@ -1,0 +1,27 @@
+[package]
+name = "jackal-collector"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+default-run = "jackal-collector"
+
+[dependencies]
+anyhow = "=1.0.100"
+chrono = { version = "=0.4.42", default-features = false, features = ["clock", "std"] }
+flate2 = "=1.1.5"
+fs2 = "=0.4.3"
+futures-util = "=0.3.31"
+reqwest = { version = "=0.12.24", default-features = false, features = ["rustls-tls", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.145", features = ["arbitrary_precision"] }
+sha2 = "=0.10.9"
+tiny_http = "=0.12.0"
+tokio = { version = "=1.48.0", features = ["macros", "rt", "time", "signal", "net"] }
+tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+overflow-checks = true
