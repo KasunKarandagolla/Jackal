@@ -1,46 +1,61 @@
-# Collector v2 offline verification — 21 December 2026
+# V3 local release qualification — 2026-12-21
 
-Parent collector-rust-v1 commit 6c468c7debddbad6e24d88487f1bd31cd59845e8.
-The two actual v1 shards halted on an unqualified "precision loss" error;
-the exact original field/value was not captured. No assertion that quantity
-precision was the sole cause. V2 widens exact quantity units and reports and
-isolates known-symbol numeric data faults, without rounding.
+Rust 1.92.0, pinned dependencies, Linux x86-64. Routine release suite:
+28 passed, zero failed, one explicitly ignored heavy test then run
+separately (1 passed). Python stdlib client: 7 passed, zero failed.
+Total 36 test cases pass. Release build passed. The cross-language
+wire check separately decoded an actual Rust-produced immutable gzip
+segment via Python, SHA-256 verified and integer conservation checked:
+BTC 15 observed minutes/contiguous-observed; ALT 14/partial. No live
+Binance, Basis, Northflank API or paid build calls.
 
-## Actual local results (Rust 1.92.0 / locked dependencies / release)
+## Stress results
 
-- Routine suite: 21 passed, zero failures; one heavy test explicitly excluded
-  from routine builds then run separately: 1 passed, zero failures.
-- Release build passed; local HTTP smoke: health 200, unauthenticated status
-  403, authenticated CLI status idle and production_routable false, v2 schema.
-- 520-symbol, 208,000 event synthetic core parity and eight saved Python
-  reference rows passed. Numeric tests cover 16-place exact quantities,
-  larger-than-u64 quantities, excessive precision, rejected price, isolated
-  symbol fault, unaffected symbol continuity, bounded diagnostic, wrong
-  market, global capacity and no truncation.
-- Storage: gzip round trip, age/cap eviction, orphan temp cleanup, exclusive
-  lock, conflict preservation, unrelated file preservation/accounting,
-  impossible free floor, bounded writer and failed temporary file cleanup.
-- 24h simulated one-shard workload (260 symbols, 1,440 minute segments,
-  374,400 rows, 4,492,800 footprint levels): 129,149,546 compressed bytes
-  written cumulatively, peak retained 7,271,346 bytes under 8 MiB test cap,
-  1,359 oldest-first evictions, 81 segments retained, 21,060 retained rows
-  decoded and checked for conservation; maximum observed write 45 ms;
-  elapsed 2,994 ms. Age sweep subsequently removed all expired segments.
-- Actual 600 MiB cap dense workload: 268 segments, 99,840 occupied levels
-  per segment, 26,757,120 total levels, 624,931,800 compressed bytes actually
-  written, peak 613,273,868 retained bytes (584.86 MiB); 263 retained
-  segments, 5 capacity evictions, no leftover temp file at any committed
-  segment boundary; newest 260 rows decoded and checked by inspector
-  conservation; maximum observed write 89 ms, elapsed 11,512 ms.
-  Test uses local RAM-backed tmpfs, not sparse files for this heavy run,
-  not Northflank's disk, CPU quota, network or storage accounting.
-  Dense retained span is only 263 minutes (~4h23m); do not infer full
-  24h retention under real peak activity.
+- 520 synthetic symbols, 208,000 aggregate events, original Python fixture
+  parity, checked decimals, wrong market, late/gap/duplicate, isolated
+  quarantine and memory cap tests retained from V2.
+- Tiered 24h synthetic shard: 260 symbols, 1,440 simulated minutes,
+  4,492,800 input price levels. 288 flow, 96 profile, 1,440 benchmark
+  segments written; 1,393,152 bytes retained (~1.33 MiB), 1 benchmark
+  age eviction (normal boundary), zero capacity evictions, zero profile
+  drops, no pressure splits; 3,120 peak profile bins; 1.776 s local.
+  Deliberately repetitive synthetic price grid; this is NOT a real market
+  storage forecast or a like-for-like compression ratio vs V2.
+- Dense high-diversity 15m shard: 260 symbols, 1,497,600 distinct input
+  price-level records across minutes. 14 adaptive splits, ALL 1,497,600
+  output price-level records retained over 15 non-overlapping fragments,
+  zero profile drops, zero capacity evictions, 99,840 peak profile bins.
+  10,815,179 bytes total retained (~10.31 MiB); 1.439 s local.
+  If this extreme pattern persisted, retention would shorten and transfer
+  grow; no claim that 48h fits. Benchmark and compact flow remained intact.
+- Partition isolation: a sparse accounting-boundary fill in the 345 MiB
+  profile lane forced eviction; benchmark lane retained all 15 minute
+  records, zero benchmark capacity evictions.
+- Actual 600 MiB journal ceiling physical byte-write test (underlying
+  bounded journal primitive, not four concurrent lanes): 268 dense
+  segments, 26,757,120 levels, 624,931,800 bytes written, 613,273,868 peak
+  retained (584.86 MiB), 5 evictions, zero ceiling violations, newest
+  260 records conservation checked. Max observed local write 131 ms,
+  elapsed 13.556 s. The test filesystem was RAM-backed tmpfs; cloud
+  shared CPU, ephemeral quota, disk latency and bandwidth not reproduced.
+- API localhost test: unauthorized 403, authenticated manifest, catalog
+  and exact digest/content download, malformed ID 400, unassigned focus
+  rejected, valid focus accepted. Python tests verify checksums, duplicate
+  conflict/rollback, missing/null observation, fragment merge and overlap
+  rejection, manifest overlap rejection, daily aggregation and conservation.
+- Rust-to-Python wire test: actual file digest
+  4e2e33fdd85e5500bf152f8fe53966c2bed39887408e952e07c62af9dc2bb4c9
+  (363 bytes; synthetic BTC + ALT profile). Routine unit fixture export
+  is opt-in solely for testing, not a deployment action.
 
-No live Binance/Basis requests, orders, paid builds, cloud resource
-additions or Northflank configuration changes were made. Previous v1
-reference benchmark (28.6x Rust core speedup) is not an end-to-end claim.
-No Docker build was performed here. The original user environment's
-ephemeral disk behavior, actual billing, crash recovery across container
-replacement, live reconciliation, readback integration, throughput and
-long-duration reliability are unverified. Production routing false.
+## Open mandatory gates
+
+Actual Docker build, live Northflank CPU/memory/lag under collection plus
+API synchronization, true storage growth and retention, live bandwidth and
+billing, remote TLS/credentials, restart behavior, exchange reconciliation,
+and actual Windows Jackal agent binding are unverified. Local tests do not
+establish real market analytical effectiveness or authority. No new account
+resources, no CI workflow, no production routing, no actual order access.
+V2 continues unchanged. V3 final candidate contains all communication
+interfaces and optional owner-bounded continuous lease; no additional
+server version just to implement the planned client is required.

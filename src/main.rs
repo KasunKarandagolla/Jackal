@@ -1,14 +1,17 @@
 mod journal;
+mod tier;
+mod api;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::DateTime;
 use futures_util::{SinkExt, StreamExt};
 use jackal_collector::{discover, manifest_hash, shard_for, Accumulator, Trade};
-use journal::{Journal, MIB};
+use journal::MIB;
+use tier::{TierStore,Focus};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    path::PathBuf,
+    
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -104,7 +107,7 @@ fn safe_equal(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
-fn start_http(state: State, stop: Stop, token: String, port: u16) -> Result<()> {
+fn start_http(state: State, stop: Stop, token: String, port: u16, mut gateway:api::Gateway) -> Result<()> {
     let server = Server::http(("0.0.0.0", port)).map_err(|e| anyhow::anyhow!("HTTP bind: {e}"))?;
     std::thread::spawn(move || {
         let expected = format!("Bearer {token}");
@@ -115,6 +118,7 @@ fn start_http(state: State, stop: Stop, token: String, port: u16) -> Result<()> 
                 Ok(None) => continue,
                 Err(_) => break,
             };
+            if req.url().starts_with("/v1/") {gateway.handle(req,&state);continue;}
             let (status, body) = if req.method() != &tiny_http::Method::Get {
                 (405, "{}".into())
             } else if req.url() == "/health" {
@@ -155,15 +159,16 @@ struct Settings {
     end: u64,
     shard: usize,
     limit: usize,
+    continuous:bool,
 }
 impl Settings {
     fn from_env() -> Result<Self> {
         let start = parse_utc(&env::var("TEST_START_UTC")?)?;
         let end = parse_utc(&env::var("TEST_END_UTC")?)?;
-        ensure!(
-            end > start && end - start <= 86_400_000,
-            "test interval must be at most 24 hours"
-        );
+        let continuous=env::var("ENABLE_CONTINUOUS").as_deref()==Ok("1");
+        ensure!(end>start && end-start<=if continuous{30*86_400_000}else{86_400_000},
+            "owner lease must be <=24h qualification or <=30d continuous");
+        ensure!(!continuous||env::var("ENABLE_LOAD_TEST").as_deref()!=Ok("1"),"test and continuous modes mutually exclusive");
         let shard: usize = env::var("SHARD")?.parse()?;
         ensure!(shard <= 1, "shard must be 0 or 1");
         let limit = env::var("SYMBOL_LIMIT")
@@ -178,6 +183,7 @@ impl Settings {
             end,
             shard,
             limit,
+            continuous,
         })
     }
 }
@@ -201,7 +207,7 @@ impl Sampler {
             peak_memory: 0,
         }
     }
-    fn report(&mut self, acc: &Accumulator, journal: &Journal, state: &State, phase: &str) {
+    fn report(&mut self, acc: &Accumulator, journal: &TierStore, state: &State, phase: &str) {
         let elapsed = self.last.elapsed().as_secs_f64();
         let current = cpu_usage();
         let cpu = match (self.usage, current) {
@@ -234,29 +240,13 @@ impl Sampler {
             "lag_hist":acc.lag_hist,"peak_latency_ms":acc.peak_lag,
             "cpu_pct_of_0_1_vcpu":cpu,"peak_sample_cpu_pct":self.peak_cpu,"cgroup_cpu":cpu_stat(),
             "memory_cgroup_bytes":mem,"peak_sample_memory_bytes":self.peak_memory,
-            "qualification_degraded":acc.counts.rejected_trades>0 || acc.counts.gap_events>0 || acc.counts.late_after_seal>0 || acc.counts.out_of_order>0 || acc.counts.reconnects>0 || acc.counts.capacity_exceeded>0 || journal.stats.capacity_evictions>0 || journal.stats.free_space_evictions>0,
-            "journal":journal.stats,"sample":journal.sample,"symbols":symbols}),
+            "qualification_degraded":acc.counts.rejected_trades>0 || acc.counts.gap_events>0 || acc.counts.late_after_seal>0 || acc.counts.out_of_order>0 || acc.counts.reconnects>0 || acc.counts.capacity_exceeded>0 || journal.degraded(),
+            "journal":journal.status(),"symbols":symbols}),
         );
         print_summary(state);
     }
 }
-async fn run(settings: Settings, state: State, stop: Stop, boot: String) -> Result<()> {
-    merge(
-        &state,
-        json!({"phase":"waiting","start_ms":settings.start,"end_ms":settings.end,"shard":settings.shard}),
-    );
-    while now() < settings.start && !stop.load(Ordering::Relaxed) {
-        sleep(Duration::from_millis(500)).await;
-    }
-    if now() >= settings.end || stop.load(Ordering::Relaxed) {
-        merge(&state, json!({"phase":"expired"}));
-        return Ok(());
-    }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("jackal-capacity-rust/0.1")
-        .build()?;
+async fn fetch_universe(client:&reqwest::Client)->Result<Vec<jackal_collector::Spec>> {
     let mut response = client.get(REST).send().await?;
     ensure!(
         !is_stop(response.status().as_u16()),
@@ -280,7 +270,26 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String) -> Resu
         );
         bytes.extend_from_slice(&chunk);
     }
-    let universe = discover(&bytes)?;
+    discover(&bytes)
+}
+async fn run(settings: Settings, state: State, stop: Stop, boot: String, focus:Focus) -> Result<()> {
+    merge(
+        &state,
+        json!({"phase":"waiting","start_ms":settings.start,"end_ms":settings.end,"shard":settings.shard,"mode":if settings.continuous{"continuous_lease"}else{"qualification"}}),
+    );
+    while now() < settings.start && !stop.load(Ordering::Relaxed) {
+        sleep(Duration::from_millis(500)).await;
+    }
+    if now() >= settings.end || stop.load(Ordering::Relaxed) {
+        merge(&state, json!({"phase":"expired"}));
+        return Ok(());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("jackal-capacity-rust/0.1")
+        .build()?;
+    let universe = fetch_universe(&client).await?;
     let hash = manifest_hash(&universe)?;
     let mut specs: Vec<_> = universe
         .iter()
@@ -305,23 +314,27 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String) -> Resu
         "assigned_symbols":specs.iter().map(|s|&s.symbol).collect::<Vec<_>>()}),
     );
     let mut acc = Accumulator::new(specs, 100000, 5000)?;
-    let mut journal = Journal::new(
-        PathBuf::from(env::var("DATA_DIR").unwrap_or_else(|_| "/data".into()))
-            .join("qualification-rust"),
-        boot,
-        600 * MIB,
-        150 * MIB,
-        86_400_000,
-    )?;
-    journal.trim(now(), 0)?;
+    let root=api::root();
+    if let Some(parent)=root.parent(){
+        let old=parent.join("qualification-rust");
+        if old.exists(){ensure!(!fs::read_dir(old)?.any(|e|e.is_ok_and(|v|v.file_name().to_string_lossy().ends_with(".gz"))),"legacy V2 journal present: export before migration");}
+    }
+    let mut journal=TierStore::new(root,boot,focus)?;
+    journal.trim(now())?;
     let mut sample = Sampler::new();
     let mut delay = 1u64;
     let mut throttle_ticker = interval(Duration::from_secs(1));
     throttle_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_report = Instant::now() - Duration::from_secs(10);
     let mut last_trim = Instant::now();
+    let mut next_manifest_check=now()+86_400_000;
     let outcome:Result<()>=async{
         'outer: while now()<settings.end&&!stop.load(Ordering::Relaxed) {
+            if settings.continuous&&now()>=next_manifest_check {
+                let revised=fetch_universe(&client).await?;
+                ensure!(manifest_hash(&revised)?==hash,"universe_changed_restart_required");
+                next_manifest_check=now()+86_400_000;
+            }
             let config=WebSocketConfig::default().max_message_size(Some(MIB as usize)).max_frame_size(Some(MIB as usize));
             let connected=timeout(Duration::from_secs(10),connect_async_with_config(WS,Some(config),false)).await;
             let mut ws=match connected{
@@ -342,14 +355,15 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String) -> Resu
                     biased;
                     _=throttle_ticker.tick()=>{
                         for (m,rows) in acc.seal(now(),false){journal.write(m,&rows,now()).context("journal write")?;}
-                        if last_trim.elapsed()>=Duration::from_secs(60){journal.trim(now(),0)?;last_trim=Instant::now();}
+                        journal.tick(now(),false)?;
+                        if last_trim.elapsed()>=Duration::from_secs(60){journal.trim(now())?;last_trim=Instant::now();}
                         if last_report.elapsed()>=Duration::from_secs(10){
                             sample.report(&acc,&journal,&state,if ack{"running"}else{"connecting"});
                             last_report=Instant::now();
                         }
                         ensure!(memory().is_none_or(|m|m<210*MIB),"memory safety ceiling");
                         if (!ack&&connected_at.elapsed()>Duration::from_secs(15))||(ack&&streams.len()>=20&&last_frame.elapsed()>Duration::from_secs(30))||
-                            connected_at.elapsed()>Duration::from_secs(84_600){break;}
+                            connected_at.elapsed()>Duration::from_secs(84_600)||(settings.continuous&&now()>=next_manifest_check){break;}
                     }
                     msg=ws.next()=>{
                         let msg=match msg{Some(Ok(m))=>m,Some(Err(e))if ws_denied(&e)=>bail!("access_or_rate_limit_websocket"),
@@ -391,6 +405,7 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String) -> Resu
         for (m, rows) in acc.seal(now(), true) {
             journal.write(m, &rows, now())?;
         }
+        journal.tick(now(),true)?;
         Ok(())
     })() } else { Ok(()) };
     let final_result = outcome.and(flush);
@@ -440,7 +455,7 @@ async fn main() -> Result<()> {
         (now() as u128) << 32 | std::process::id() as u128
     );
     let state = Arc::new(Mutex::new(
-        json!({"schema":"jackal-rust-capacity-v2","boot_id":boot,"phase":"idle","production_routable":false}),
+        json!({"schema":"jackal-rust-capacity-v3","boot_id":boot,"phase":"idle","production_routable":false}),
     ));
     let stop = Arc::new(AtomicBool::new(false));
     let ss = stop.clone();
@@ -459,10 +474,14 @@ async fn main() -> Result<()> {
     });
     let token = env::var("STATUS_TOKEN").unwrap_or_default();
     let port = env::var("PORT").unwrap_or_else(|_| "8080".into()).parse()?;
-    start_http(state.clone(), stop.clone(), token, port)?;
-    if env::var("ENABLE_LOAD_TEST").as_deref() == Ok("1") {
+    let focus:Focus=Arc::new(Mutex::new(Default::default()));
+    let enabled=env::var("ENABLE_DATA_API").as_deref()==Ok("1");
+    let data_token=env::var("DATA_TOKEN").unwrap_or_default();
+    ensure!(!enabled||data_token.len()>=32,"DATA_TOKEN must have at least 32 characters");
+    start_http(state.clone(), stop.clone(), token, port,api::Gateway::new(api::root(),data_token,focus.clone(),enabled))?;
+    if env::var("ENABLE_LOAD_TEST").as_deref()==Ok("1") || env::var("ENABLE_CONTINUOUS").as_deref()==Ok("1") {
         let result = match Settings::from_env() {
-            Ok(cfg) => run(cfg, state.clone(), stop.clone(), boot).await,
+            Ok(cfg) => run(cfg, state.clone(), stop.clone(), boot,focus).await,
             Err(e) => Err(e),
         };
         if let Err(e) = result {

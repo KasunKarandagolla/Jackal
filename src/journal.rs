@@ -1,10 +1,12 @@
 use anyhow::{ensure, Context, Result};
 use flate2::{write::GzEncoder, Compression};
+#[cfg(test)]
 use jackal_collector::Row;
 use serde::Serialize;
+use sha2::{Digest,Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -36,7 +38,6 @@ pub struct Journal {
     free_floor: u64,
     max_age: u64,
     pub stats: Stats,
-    pub sample: Vec<serde_json::Value>,
 }
 fn segment_time(name: &str) -> Option<u64> {
     let rest = name.strip_prefix("minute-")?.strip_suffix(".jsonl.gz")?;
@@ -44,7 +45,8 @@ fn segment_time(name: &str) -> Option<u64> {
     let time = parts.next()?;
     let boot = parts.next()?;
     let counter = parts.next()?;
-    if parts.next().is_some()
+    let hash = parts.next();
+    if parts.next().is_some() || hash.is_some_and(|h| h.len()!=64 || !h.bytes().all(|b|b.is_ascii_hexdigit()))
         || time.len() != 13
         || boot.len() != 32
         || counter.len() != 6
@@ -109,7 +111,6 @@ impl Journal {
             free_floor,
             max_age,
             stats,
-            sample: Vec::new(),
         })
     }
     pub fn trim(&mut self, stamp: u64, incoming: u64) -> Result<()> {
@@ -161,13 +162,18 @@ impl Journal {
             "storage headroom unavailable");
         Ok(())
     }
+    #[cfg(test)]
     pub fn write(&mut self, minute: u64, rows: &[Row], stamp: u64) -> Result<()> {
-        let begin = Instant::now();
+        let levels=rows.iter().map(|r| r.levels.len()).sum::<usize>();
+        self.write_records(minute,rows,levels,stamp)?;
+        Ok(())
+    }
+    pub fn write_records<T:Serialize>(&mut self, minute:u64, rows:&[T], levels:usize, stamp:u64)->Result<()> {
+        let begin=Instant::now();
         // Reserve a conservative upper estimate for JSON plus codec overhead;
         // the bounded writer enforces the chosen reservation even if estimate is wrong.
-        let estimate = rows.iter().try_fold(65536u64, |n, r| {
-            n.checked_add(2048)?.checked_add((r.levels.len() as u64).checked_mul(192)?)
-        }).context("segment reservation overflow")?;
+        let estimate = 65536u64.checked_add((rows.len() as u64).checked_mul(2048).context("row estimate")?)
+            .and_then(|n|n.checked_add((levels as u64).checked_mul(192)?)).context("segment reservation overflow")?;
         let reserve = (16 * MIB).min(self.cap).min(estimate);
         let seq = self.stats.written + 1;
         let final_path = self.root.join(format!(
@@ -198,7 +204,15 @@ impl Journal {
             ensure!(size <= reserve, "segment exceeded bounded reservation");
             ensure!(fs2::available_space(&self.root)? >= self.free_floor, "storage free floor crossed");
             ensure!(!final_path.exists(), "segment conflict");
-            fs::rename(&temp, &final_path)?;
+            let mut hash=Sha256::new();
+            let mut input=File::open(&temp)?;
+            let mut buf=[0u8;65536];
+            loop { let n=input.read(&mut buf)?; if n==0 {break;} hash.update(&buf[..n]); }
+            drop(input);
+            let digest=format!("{:x}",hash.finalize());
+            let committed=self.root.join(format!("minute-{minute:013}-{}-{seq:06}-{digest}.jsonl.gz",self.boot));
+            ensure!(!committed.exists(),"segment digest conflict");
+            fs::rename(&temp, &committed)?;
             sync_dir(&self.root)?;
             self.stats.written = seq;
             self.stats.bytes += size;
@@ -211,18 +225,6 @@ impl Journal {
                 .stats
                 .max_write_ms
                 .max(begin.elapsed().as_millis() as u64);
-            let mut sorted: Vec<_> = rows.iter().collect();
-            sorted.sort_by_key(|r| {
-                (
-                    !matches!(r.symbol.as_str(), "BTCUSDT" | "ETHUSDT"),
-                    std::cmp::Reverse(r.count),
-                    r.symbol.as_str(),
-                )
-            });
-            self.sample=sorted.into_iter().take(8).map(|r|serde_json::json!({
-                "symbol":r.symbol,"minute_ms":r.minute_ms,"price_scale":r.price_scale,"qty_scale":r.qty_scale,
-                "buy":r.buy,"sell":r.sell,"quote":r.quote,"count":r.count,"quality":r.quality
-            })).collect();
             Ok(())
         })();
         if result.is_err() && temp.exists() {
