@@ -16,13 +16,12 @@ Jackal remains the analytical reasoning agent.
   gaps/duplicates/late windows, reconnects and planned refresh, no proxy/IP
   rotation. Explicit halt for access/rate-limit status. Absolute deadline
   and explicit opt-in. No automatic REST backfill in this qualification run.
-- Exchange tick-aligned integer prices and quantities, checked 128-bit
+- Exchange tick-aligned integer prices and independently scaled executed quantities (16 decimal places, exact u128), checked 128-bit
   accumulation, exact buy/sell volume, quote numerator, minute-level OHLC,
   footprint by price, aggregate IDs and counts. No coarsening when a safety
   ceiling is reached. A quiet symbol is not automatically a zero-volume bar.
 - Compact gzip JSONL closed-minute segment journal, batched buffered writes,
-  storage ceiling, age retention. No individual raw-trade storage. Each row is
-  compatible with the Python reference on the retained schema/units.
+  600 MiB storage ceiling including temporary writes and other regular files in the journal root; age retention, oldest-first capacity eviction, 150 MiB filesystem free-space target, exclusive writer lock, startup orphan cleanup, atomic final commits. No individual raw-trade storage. Row fields retain the scale metadata; production discovery uses a wider quantity scale. Never join rows of incompatible scales or manifests.
 - Local `inspect` command validates row conservation and computes observed
   cumulative delta, exact VWAP fraction, 70% value area and POC, VAH, VAL,
   occupied-bin footprint, price progress and high/low executed-flow facts.
@@ -61,7 +60,7 @@ Northflank throttling.
 ## Northflank (owner-controlled; check free-account billing first)
 
 No new services, storage additions, plan upgrades, or paid resources.
-Select branch `collector-rust-v1` and repository Dockerfile on the existing
+Select branch `collector-rust-v2` and repository Dockerfile on the existing
 two services. 1 replica, 0.1 shared vCPU, 256 MB, 1 GB ephemeral disk.
 Build can download dependencies; check the free build/bandwidth allowances.
 Disable unintended CI/CD rollouts while switching. Read status in Shell
@@ -85,6 +84,8 @@ No real tokens or dates are committed. A nonzero SYMBOL_LIMIT is a smoke-test
 subset, never full-universe capacity evidence. For private local access from
 a computer, use HTTP on loopback; for public endpoint use HTTPS and private
 token. Status defaults to one request per second maximum.
+
+An isolated invalid price/quantity quarantines only that symbol for the boot. The first error includes its field, bounded input, ID and scale; subsequent frames are counted and ignored. Any such fault degrades qualification. Unknown stream schema, storage errors and global capacity errors still halt a shard. No automatic restart into a fresh test or fabricated completeness.
 
 Runtime stores `/data/qualification-rust/minute-*.jsonl.gz`.
 The image contains only release collector, not Python or compiler.
@@ -119,3 +120,46 @@ Ephemeral storage disappears when Northflank restarts a container. No free
 host SLA or zero-cost guarantee is claimed. Durable storage and recovery,
 measured 0.1-vCPU throughput, live transport, and seven-day operational
 qualification are separate mandatory gates before any production routing.
+
+## V2 acceptance changes
+
+The previous live run halted both shards on a bare precision-loss message;
+the specific offending symbol and field were not retained, so the exact
+root cause is unverified. V2 decouples quantity precision from order-entry
+lot size and preserves up to 16 decimal digits, using checked u128.
+Price data is still required to be exactly representable and tick-aligned.
+No rounding, price coarsening, silent symbol exclusions or false reconciliation.
+
+Storage uses a bounded compressed-output writer and reserves headroom before
+writing. Maximum reservation is 16 MiB per segment, smaller for small
+batches. Conservative reservation can remove old segments before the journal
+reaches 600 MiB. No promise of a full 24-hour history if it does not fit.
+The actual free-space probe may reflect the host filesystem rather than
+the platform's enforced ephemeral quota. The explicit managed byte limit
+is independent of that probe. Platform logs, image layers, other directories
+and billing are not controlled by the journal. No new resources are needed.
+
+Status schema is `jackal-rust-capacity-v2`; compare shard hashes only within
+the same version. `qualification_degraded` is a conservative alarm, not the
+whole acceptance decision. Review coverage, boot IDs, reported retention
+bounds, gap/late counters, resource headroom and explicit final status.
+No production use of data marked partial or merely observed.
+
+Offline heavy physical-cap test (explicit; omitted from Docker's routine
+test run to avoid expensive build work):
+```
+cargo test --locked --release physical_production_cap_dense_stress -- --ignored --nocapture
+```
+
+Live acceptance: run the existing two free services only, after checking
+account billing and build allowances. Do not enable C01–C05 routing.
+At least one synchronized 24-hour run across both shards: no crash,
+no quarantine, no unaccounted symbol or ID gap, no sustained CPU throttling,
+no unexpected storage truncation for the agreed lookback, no missing
+resource metrics. Inspect p95 lag, peak memory, storage retention, data
+conservation, and full-universe manifest. Include a real high-volume market
+period and test restart/gap recovery before production approval. Reconcile
+closed-bar quantities/quote volume against an independent native source
+before granting decision-boundary authority. Listing/delisting refresh,
+durable history, approved retrieval and reconciliation remain production
+work; a capacity pass is not a production approval.

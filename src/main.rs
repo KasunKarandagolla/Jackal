@@ -228,10 +228,13 @@ impl Sampler {
         merge(
             state,
             json!({"phase":phase,"reported_ms":now(),"observed_symbols":acc.observed(),
+            "quarantined_count":acc.symbols.iter().filter(|s|s.quarantine.is_some()).count(),
+            "quarantine_sample":acc.symbols.iter().filter_map(|s|s.quarantine.as_ref()).take(8).collect::<Vec<_>>(),
             "events":acc.counts,"active_bins":acc.bins,"peak_bins":acc.peak_bins,"latency_p95_upper_ms":acc.p95(),
             "lag_hist":acc.lag_hist,"peak_latency_ms":acc.peak_lag,
             "cpu_pct_of_0_1_vcpu":cpu,"peak_sample_cpu_pct":self.peak_cpu,"cgroup_cpu":cpu_stat(),
             "memory_cgroup_bytes":mem,"peak_sample_memory_bytes":self.peak_memory,
+            "qualification_degraded":acc.counts.rejected_trades>0 || acc.counts.gap_events>0 || acc.counts.late_after_seal>0 || acc.counts.out_of_order>0 || acc.counts.reconnects>0 || acc.counts.capacity_exceeded>0 || journal.stats.capacity_evictions>0 || journal.stats.free_space_evictions>0,
             "journal":journal.stats,"sample":journal.sample,"symbols":symbols}),
         );
         print_summary(state);
@@ -310,11 +313,13 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String) -> Resu
         150 * MIB,
         86_400_000,
     )?;
+    journal.trim(now(), 0)?;
     let mut sample = Sampler::new();
     let mut delay = 1u64;
     let mut throttle_ticker = interval(Duration::from_secs(1));
     throttle_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_report = Instant::now() - Duration::from_secs(10);
+    let mut last_trim = Instant::now();
     let outcome:Result<()>=async{
         'outer: while now()<settings.end&&!stop.load(Ordering::Relaxed) {
             let config=WebSocketConfig::default().max_message_size(Some(MIB as usize)).max_frame_size(Some(MIB as usize));
@@ -337,6 +342,7 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String) -> Resu
                     biased;
                     _=throttle_ticker.tick()=>{
                         for (m,rows) in acc.seal(now(),false){journal.write(m,&rows,now()).context("journal write")?;}
+                        if last_trim.elapsed()>=Duration::from_secs(60){journal.trim(now(),0)?;last_trim=Instant::now();}
                         if last_report.elapsed()>=Duration::from_secs(10){
                             sample.report(&acc,&journal,&state,if ack{"running"}else{"connecting"});
                             last_report=Instant::now();
@@ -354,7 +360,7 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String) -> Resu
                                 let recv=now();
                                 let envelope:Envelope=serde_json::from_str(text.as_str()).context("stream schema")?;
                                 if let Some(t)=envelope.data{
-                                    if ack{acc.trade(&t,recv)?;}else{acc.counts.pre_ack_frames+=1;}
+                                    if ack{acc.ingest(&t,recv)?;}else{acc.counts.pre_ack_frames+=1;}
                                 }else{
                                     let v:Value=serde_json::from_str(text.as_str())?;
                                     ensure!(v.get("id").and_then(Value::as_u64)==Some(1)&&v.get("result")==Some(&Value::Null),"unexpected subscription response");
@@ -381,12 +387,12 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String) -> Resu
         Ok(())
     }.await;
     acc.disconnected();
-    let flush = (|| -> Result<()> {
+    let flush = if outcome.is_ok() { (|| -> Result<()> {
         for (m, rows) in acc.seal(now(), true) {
             journal.write(m, &rows, now())?;
         }
         Ok(())
-    })();
+    })() } else { Ok(()) };
     let final_result = outcome.and(flush);
     sample.report(
         &acc,
@@ -434,7 +440,7 @@ async fn main() -> Result<()> {
         (now() as u128) << 32 | std::process::id() as u128
     );
     let state = Arc::new(Mutex::new(
-        json!({"schema":"jackal-rust-capacity-v1","boot_id":boot,"phase":"idle","production_routable":false}),
+        json!({"schema":"jackal-rust-capacity-v2","boot_id":boot,"phase":"idle","production_routable":false}),
     ));
     let stop = Arc::new(AtomicBool::new(false));
     let ss = stop.clone();

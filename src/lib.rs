@@ -19,7 +19,7 @@ pub struct Spec {
     pub tick_units: u64,
 }
 
-pub fn units(value: &str, scale: u32) -> Result<u64> {
+pub fn wide_units(value: &str, scale: u32) -> Result<u128> {
     ensure!(scale <= 16 && value.len() <= 40, "decimal bounds");
     let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
     ensure!(
@@ -28,18 +28,18 @@ pub fn units(value: &str, scale: u32) -> Result<u64> {
     );
     ensure!(!value.contains('.') || !frac.is_empty(), "empty fraction");
     ensure!(frac.bytes().all(|x| x.is_ascii_digit()), "invalid fraction");
-    let mut n = 0u64;
+    let mut n = 0u128;
     for digit in whole.bytes() {
         n = n
             .checked_mul(10)
-            .and_then(|x| x.checked_add((digit - b'0') as u64))
+            .and_then(|x| x.checked_add((digit - b'0') as u128))
             .context("units overflow")?;
     }
     for i in 0..scale as usize {
         let d = frac.as_bytes().get(i).copied().unwrap_or(b'0');
         n = n
             .checked_mul(10)
-            .and_then(|x| x.checked_add((d - b'0') as u64))
+            .and_then(|x| x.checked_add((d - b'0') as u128))
             .context("units overflow")?;
     }
     ensure!(
@@ -51,6 +51,10 @@ pub fn units(value: &str, scale: u32) -> Result<u64> {
         "precision loss"
     );
     Ok(n)
+}
+
+pub fn units(value: &str, scale: u32) -> Result<u64> {
+    u64::try_from(wide_units(value, scale)?).context("price units overflow")
 }
 
 fn scale(s: &str) -> Result<u32> {
@@ -115,8 +119,10 @@ pub fn discover(body: &[u8]) -> Result<Vec<Spec>> {
             .and_then(|f| f.step_size.as_deref())
             .context("lot filter")?;
         let ps = scale(tick)?;
-        let qs = scale(step)?.max(s.quantity_precision);
-        ensure!(qs <= 16, "quantity scale");
+        let declared = scale(step)?.max(s.quantity_precision);
+        ensure!(declared <= 16, "quantity scale");
+        // Executed quantities need not share the order-entry lot scale.
+        let qs = 16;
         let spec = Spec {
             symbol: s.symbol.clone(),
             price_scale: ps,
@@ -216,6 +222,8 @@ pub struct Counters {
     pub pre_ack_frames: u64,
     pub reconnects: u64,
     pub capacity_exceeded: u64,
+    pub rejected_trades: u64,
+    pub quarantined_frames: u64,
     pub sealed_partial: u64,
     pub sealed_observed_contiguous: u64,
 }
@@ -224,6 +232,7 @@ pub struct SymbolState {
     pub last_id: Option<u64>,
     pub last_seen_ms: Option<u64>,
     pub gap_events: u64,
+    pub quarantine: Option<String>,
     #[serde(skip)]
     epoch: Option<u64>,
 }
@@ -244,6 +253,15 @@ pub struct Accumulator {
     epoch: u64,
     ready_ms: Option<u64>,
 }
+#[derive(Debug)]
+struct SymbolFault(String);
+impl std::fmt::Display for SymbolFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SymbolFault {}
+
 fn add(a: u128, b: u128) -> Result<u128> {
     a.checked_add(b).context("accumulator overflow")
 }
@@ -293,6 +311,32 @@ impl Accumulator {
             b.partial = true;
         }
     }
+    // Only identified numeric input faults are isolated. Unknown schema,
+    // capacity and infrastructure errors remain fatal.
+    pub fn ingest(&mut self, t: &Trade<'_>, recv: u64) -> Result<()> {
+        ensure!(t.kind == "aggTrade" && t.market.unwrap_or(1) == 1, "unexpected market/event");
+        if let Some(&i) = self.index.get(t.symbol.as_ref()) {
+            if self.symbols[i].quarantine.is_some() {
+                self.counts.quarantined_frames += 1;
+                return Ok(());
+            }
+        }
+        match self.trade(t, recv) {
+            Err(e) if e.downcast_ref::<SymbolFault>().is_some() => {
+                let i = self.index[t.symbol.as_ref()];
+                self.counts.rejected_trades += 1;
+                self.partial_symbol(i);
+                self.symbols[i].quarantine = Some(format!(
+                    "symbol={} id={} ts={} price={:?} qty={:?} price_scale={} qty_scale={} tick={} error={}",
+                    t.symbol, t.id, t.ts, t.price.chars().take(48).collect::<String>(), t.qty.chars().take(48).collect::<String>(),
+                    self.specs[i].price_scale, self.specs[i].qty_scale,
+                    self.specs[i].tick_units, e
+                ));
+                Ok(())
+            }
+            other => other,
+        }
+    }
     pub fn trade(&mut self, t: &Trade<'_>, recv: u64) -> Result<()> {
         ensure!(
             t.kind == "aggTrade" && t.market.unwrap_or(1) == 1,
@@ -336,12 +380,15 @@ impl Accumulator {
             return Ok(());
         }
         let spec = &self.specs[i];
-        let p = units(t.price, spec.price_scale)?;
-        let q = units(t.qty, spec.qty_scale)? as u128;
-        ensure!(
-            p > 0 && q > 0 && p % spec.tick_units == 0,
-            "invalid or off-tick trade"
-        );
+        let p = units(t.price, spec.price_scale)
+            .map_err(|e| SymbolFault(format!("price: {e}")))?;
+        let q = wide_units(t.qty, spec.qty_scale)
+            .map_err(|e| SymbolFault(format!("quantity: {e}")))?;
+        if p == 0 || q == 0 || p % spec.tick_units != 0 {
+            return Err(SymbolFault("zero or off-tick price/quantity".into()).into());
+        }
+        let trade_quote = (p as u128).checked_mul(q)
+            .ok_or_else(|| SymbolFault("trade notional overflow".into()))?;
         let key = (i, minute);
         let first = self.symbols[i].epoch != Some(self.epoch);
         let partial = first || gap || self.ready_ms.is_none_or(|ms| minute < ms);
@@ -379,7 +426,7 @@ impl Accumulator {
         };
         let quote = add(
             b.quote,
-            (p as u128).checked_mul(q).context("notional overflow")?,
+            trade_quote,
         )?;
         let count = b.count.checked_add(1).context("count overflow")?;
         let level_count = prev.count.checked_add(1).context("level count overflow")?;

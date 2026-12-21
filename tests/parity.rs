@@ -33,8 +33,8 @@ fn discover_and_partition() {
     let str_spec = r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","contractType":"PERPETUAL","quoteAsset":"USDT","marginAsset":"USDT","quantityPrecision":3,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.0100"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},{"symbol":"币安USDT","status":"TRADING","contractType":"PERPETUAL","quoteAsset":"USDT","marginAsset":"USDT","quantityPrecision":3,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]}]}"#;
     let s = discover(str_spec.as_bytes()).unwrap();
     assert_eq!(s.len(), 2);
-    assert_eq!(s[0], spec("BTCUSDT"));
-    assert_eq!(s[1], spec("币安USDT"));
+    assert_eq!(s[0], Spec { qty_scale: 16, ..spec("BTCUSDT") });
+    assert_eq!(s[1], Spec { qty_scale: 16, ..spec("币安USDT") });
     let count = (0..520)
         .filter(|i| shard_for(&format!("S{i}USDT")) == 0)
         .count();
@@ -293,4 +293,57 @@ fn replay_python_generated_evidence() {
     for (k, v) in f["metrics"].as_object().unwrap() {
         assert_eq!(counts[k], *v, "{k}");
     }
+}
+
+#[test]
+fn wide_executed_quantity_and_fault_isolation() {
+    let mut a = Accumulator::new(vec![
+        Spec { qty_scale: 16, ..spec("BTCUSDT") },
+        Spec { qty_scale: 16, ..spec("ETHUSDT") },
+    ], 100, 100).unwrap();
+    a.connected(M-1);
+    assert_eq!(wide_units("1000000000000.1234567890123456",16).unwrap(),10000000000001234567890123456);
+    a.ingest(&event(1,M+1,"100.00","0.0000000000000001",false,"BTCUSDT"),M+2).unwrap();
+    a.ingest(&event(1,M+1,"100.00","0.1234567890123456",false,"ETHUSDT"),M+2).unwrap();
+    a.ingest(&event(2,M+3,"100.001","0.001",false,"BTCUSDT"),M+4).unwrap();
+    a.ingest(&event(3,M+5,"100.00","1",false,"BTCUSDT"),M+6).unwrap();
+    a.ingest(&event(2,M+5,"100.01","1.0000000000000000",true,"ETHUSDT"),M+6).unwrap();
+    assert_eq!(a.counts.rejected_trades,1);
+    assert_eq!(a.counts.quarantined_frames,1);
+    assert!(a.symbols[0].quarantine.as_ref().unwrap().contains("price: precision loss"));
+    assert!(a.symbols[1].quarantine.is_none());
+    let g=a.seal(M+65000,false);
+    assert_eq!(g[&M][0].count,1);
+    assert_eq!(g[&M][0].quality,"partial");
+    assert_eq!(g[&M][1].count,2);
+    a.ingest(&event(4,M+60005,"100.00","1",false,"BTCUSDT"),M+65006).unwrap();
+    a.ingest(&event(3,M+60005,"100.00","1",false,"ETHUSDT"),M+65006).unwrap();
+    let g=a.seal(M+125000,false);
+    assert_eq!(g[&(M+60000)].len(),1);
+    assert_eq!(g[&(M+60000)][0].symbol,"ETHUSDT");
+    assert_eq!(g[&(M+60000)][0].quality,"observed_contiguous");
+}
+
+#[test]
+fn quantity_precision_overflow_and_global_capacity_fail_closed() {
+    let mut a=Accumulator::new(vec![Spec {qty_scale:16,..spec("BTCUSDT")},spec("ETHUSDT")],1,100).unwrap();
+    a.connected(M-1);
+    a.ingest(&event(1,M+1,"100","0.00000000000000001",false,"BTCUSDT"),M+2).unwrap();
+    assert!(a.symbols[0].quarantine.as_ref().unwrap().contains("quantity: precision loss"));
+    a.ingest(&event(1,M+1,"100","1",false,"ETHUSDT"),M+2).unwrap();
+    assert!(a.ingest(&event(2,M+2,"101","1",false,"ETHUSDT"),M+3).is_err());
+    assert_eq!(a.counts.capacity_exceeded,1);
+    assert!(a.symbols[1].quarantine.is_none());
+}
+
+#[test]
+fn diagnostic_is_bounded_and_quarantine_does_not_hide_wrong_market() {
+    let mut a=Accumulator::new(vec![spec("BTCUSDT")],100,100).unwrap();
+    a.connected(M-1);
+    let long="9".repeat(10000);
+    a.ingest(&event(1,M+1,"100",&long,false,"BTCUSDT"),M+2).unwrap();
+    assert!(a.symbols[0].quarantine.as_ref().unwrap().len()<512);
+    let mut t=event(2,M+2,"100","1",false,"BTCUSDT");
+    t.market=Some(2);
+    assert!(a.ingest(&t,M+3).is_err());
 }
