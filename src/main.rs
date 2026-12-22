@@ -297,8 +297,52 @@ impl Sampler {
     }
 }
 
-async fn fetch_universe(client: &reqwest::Client, epoch: u32) -> Result<Vec<jackal_collector::Spec>> {
-    let mut response = client.get(REST).send().await?;
+const MAX_SEAL_QUEUE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn resolve_feed_urls() -> Result<(String, String)> {
+    let allow_mock = env::var("ALLOW_LOOPBACK_MOCK_FEED").as_deref() == Ok("1");
+    let rest = env::var("EXCHANGE_REST_URL").unwrap_or_else(|_| REST.into());
+    let ws = env::var("EXCHANGE_WS_URL").unwrap_or_else(|_| WS.into());
+    if rest != REST || ws != WS {
+        ensure!(allow_mock, "custom feed URLs require ALLOW_LOOPBACK_MOCK_FEED=1");
+        ensure!(
+            is_loopback_url(&rest, &["http://", "https://"])
+                && is_loopback_url(&ws, &["ws://", "wss://"]),
+            "mock feed URLs must strictly target loopback (127.0.0.1/localhost)"
+        );
+    }
+    Ok((rest, ws))
+}
+
+fn is_loopback_url(url: &str, schemes: &[&str]) -> bool {
+    let Some(rest) = schemes.iter().find_map(|s| url.strip_prefix(s)) else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    (host == "127.0.0.1" || host == "localhost") && !authority.contains('@')
+}
+
+struct SealJob {
+    minute: u64,
+    rows: Vec<jackal_collector::Row>,
+    stamp: u64,
+    est_bytes: u64,
+    finish: bool,
+}
+
+fn estimate_rows_bytes(rows: &[jackal_collector::Row]) -> u64 {
+    rows.iter()
+        .map(|r| 256u64 + (r.levels.len() as u64) * 64)
+        .sum()
+}
+
+async fn fetch_universe(
+    client: &reqwest::Client,
+    rest_url: &str,
+    epoch: u32,
+) -> Result<Vec<jackal_collector::Spec>> {
+    let mut response = client.get(rest_url).send().await?;
     ensure!(
         !is_stop(response.status().as_u16()),
         "access_or_rate_limit_{}",
@@ -352,14 +396,15 @@ async fn run(
         merge(&state, json!({"phase":"expired"}));
         return Ok(());
     }
+    let (rest_url, ws_url) = resolve_feed_urls()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("jackal-collector-v4/0.4")
         .build()?;
     let mut metadata_epoch = 1u32;
-    let universe = fetch_universe(&client, metadata_epoch).await?;
-    let hash = manifest_hash(&universe)?;
+    let universe = fetch_universe(&client, &rest_url, metadata_epoch).await?;
+    let mut hash = manifest_hash(&universe)?;
     let mut specs: Vec<_> = universe
         .iter()
         .filter(|x| shard_for(&x.symbol) == settings.shard)
@@ -402,9 +447,58 @@ async fn run(
             );
         }
     }
-    let mut journal = TierStore::new_with_catalog(root, boot, focus, catalog)?;
-    journal.set_metadata_epoch(metadata_epoch);
-    journal.trim(now())?;
+    let mut journal_opt = Some(TierStore::new_with_catalog(root, boot, focus, catalog)?);
+    if let Some(j) = journal_opt.as_mut() {
+        j.set_metadata_epoch(metadata_epoch);
+        j.trim(now())?;
+    }
+    let last_journal_status = Arc::new(Mutex::new(
+        journal_opt.as_ref().unwrap().status(),
+    ));
+    let last_journal_degraded = Arc::new(AtomicBool::new(false));
+    let queued_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seal_err = Arc::new(Mutex::new(None::<String>));
+
+    let (seal_tx, seal_handle) = if settings.seal_worker_threaded {
+        let mut worker_journal = journal_opt.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SealJob>(64);
+        let q_bytes = queued_bytes.clone();
+        let c_ref = counters.clone();
+        let j_stat = last_journal_status.clone();
+        let j_deg = last_journal_degraded.clone();
+        let s_err = seal_err.clone();
+        let handle = std::thread::spawn(move || {
+            let mut last_trim = Instant::now();
+            while let Ok(job) = rx.recv() {
+                if !job.rows.is_empty() {
+                    if let Err(e) = worker_journal.write(job.minute, &job.rows, job.stamp) {
+                        *s_err.lock().unwrap() = Some(format!("seal worker write: {e:#}"));
+                        break;
+                    }
+                }
+                if let Err(e) = worker_journal.tick(job.stamp, job.finish) {
+                    *s_err.lock().unwrap() = Some(format!("seal worker tick: {e:#}"));
+                    break;
+                }
+                worker_journal.update_pressure(memory_current_bytes(), memory_limit_bytes());
+                if last_trim.elapsed() >= Duration::from_secs(60) || job.finish {
+                    if let Err(e) = worker_journal.trim(job.stamp) {
+                        *s_err.lock().unwrap() = Some(format!("seal worker trim: {e:#}"));
+                        break;
+                    }
+                    last_trim = Instant::now();
+                }
+                let rem = q_bytes.fetch_sub(job.est_bytes.min(q_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                c_ref.update_queue_high_water(rem.saturating_sub(job.est_bytes));
+                *j_stat.lock().unwrap() = worker_journal.status();
+                j_deg.store(worker_journal.degraded(), Ordering::Relaxed);
+            }
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
     let mut sample = Sampler::new();
     let mut delay = 1u64;
     let mut throttle_ticker = interval(Duration::from_secs(1));
@@ -418,6 +512,9 @@ async fn run(
 
     let outcome: Result<()> = async {
         'outer: while now() < settings.end && !stop.load(Ordering::Relaxed) {
+            if let Some(err) = seal_err.lock().unwrap().clone() {
+                bail!("{err}");
+            }
             if settings.continuous
                 && (now() >= next_manifest_check
                     || (acc.has_quarantined()
@@ -430,7 +527,7 @@ async fn run(
                 } else {
                     next_manifest_check = now() + 86_400_000;
                 }
-                if let Ok(revised) = fetch_universe(&client, metadata_epoch + 1).await {
+                if let Ok(revised) = fetch_universe(&client, &rest_url, metadata_epoch + 1).await {
                     let rev_hash = manifest_hash(&revised)?;
                     if rev_hash != hash {
                         let shard_revised: Vec<_> = revised
@@ -445,11 +542,23 @@ async fn run(
                         )?;
                         if !changed.is_empty() {
                             metadata_epoch += 1;
-                            journal.set_metadata_epoch(metadata_epoch);
-                            for (m, rows) in epoch_flushed {
-                                journal.write(m, &rows, now()).context("epoch seal write")?;
+                            hash = rev_hash;
+                            if let Some(j) = journal_opt.as_mut() {
+                                j.set_metadata_epoch(metadata_epoch);
+                                for (m, rows) in epoch_flushed {
+                                    j.write(m, &rows, now()).context("epoch seal write")?;
+                                }
+                            } else if let Some(tx) = seal_tx.as_ref() {
+                                for (m, rows) in epoch_flushed {
+                                    let est = estimate_rows_bytes(&rows);
+                                    let cur = queued_bytes.fetch_add(est, Ordering::Relaxed) + est;
+                                    ensure!(cur <= MAX_SEAL_QUEUE_BYTES, "seal queue byte ceiling exceeded");
+                                    counters.update_queue_high_water(cur);
+                                    tx.send(SealJob { minute: m, rows, stamp: now(), est_bytes: est, finish: false })
+                                        .context("seal queue closed")?;
+                                }
                             }
-                            merge(&state, json!({"metadata_epoch": metadata_epoch}));
+                            merge(&state, json!({"metadata_epoch": metadata_epoch, "universe_sha256": hash}));
                         }
                     }
                 }
@@ -459,7 +568,7 @@ async fn run(
                 .max_frame_size(Some(MIB as usize));
             let connected = timeout(
                 Duration::from_secs(10),
-                connect_async_with_config(WS, Some(config), false),
+                connect_async_with_config(ws_url.as_str(), Some(config), false),
             )
             .await;
             let mut ws = match connected {
@@ -499,20 +608,43 @@ async fn run(
                     biased;
                     _ = throttle_ticker.tick() => {
                         let ts = now();
-                        for (m, rows) in acc.seal(ts, false) {
-                            journal.write(m, &rows, ts).context("journal write")?;
-                        }
-                        journal.tick(ts, false)?;
-                        journal.update_pressure(memory_current_bytes(), memory_limit_bytes());
-                        if last_trim.elapsed() >= Duration::from_secs(60) {
-                            journal.trim(ts)?;
-                            last_trim = Instant::now();
+                        let sealed = acc.seal(ts, false);
+                        if let Some(j) = journal_opt.as_mut() {
+                            let mut batch_est = 0u64;
+                            for (m, rows) in sealed {
+                                batch_est += estimate_rows_bytes(&rows);
+                                counters.update_queue_high_water(batch_est);
+                                j.write(m, &rows, ts).context("journal write")?;
+                            }
+                            counters.update_queue_high_water(0);
+                            j.tick(ts, false)?;
+                            j.update_pressure(memory_current_bytes(), memory_limit_bytes());
+                            if last_trim.elapsed() >= Duration::from_secs(60) {
+                                j.trim(ts)?;
+                                last_trim = Instant::now();
+                            }
+                            *last_journal_status.lock().unwrap() = j.status();
+                            last_journal_degraded.store(j.degraded(), Ordering::Relaxed);
+                        } else if let Some(tx) = seal_tx.as_ref() {
+                            let mut sent_any = false;
+                            for (m, rows) in sealed {
+                                let est = estimate_rows_bytes(&rows);
+                                let cur = queued_bytes.fetch_add(est, Ordering::Relaxed) + est;
+                                ensure!(cur <= MAX_SEAL_QUEUE_BYTES, "seal queue byte ceiling exceeded");
+                                counters.update_queue_high_water(cur);
+                                tx.send(SealJob { minute: m, rows, stamp: ts, est_bytes: est, finish: false })
+                                    .context("seal queue closed")?;
+                                sent_any = true;
+                            }
+                            if !sent_any {
+                                let _ = tx.try_send(SealJob { minute: 0, rows: Vec::new(), stamp: ts, est_bytes: 0, finish: false });
+                            }
                         }
                         if last_report.elapsed() >= Duration::from_secs(10) {
                             sample.report(
                                 &acc,
-                                journal.status(),
-                                journal.degraded(),
+                                last_journal_status.lock().unwrap().clone(),
+                                last_journal_degraded.load(Ordering::Relaxed),
                                 &counters,
                                 &state,
                                 if ack { "running" } else { "connecting" },
@@ -595,20 +727,40 @@ async fn run(
     let flush = if outcome.is_ok() {
         (|| -> Result<()> {
             let ts = now();
-            for (m, rows) in acc.seal(ts, true) {
-                journal.write(m, &rows, ts)?;
+            let sealed = acc.seal(ts, true);
+            if let Some(j) = journal_opt.as_mut() {
+                for (m, rows) in sealed {
+                    j.write(m, &rows, ts)?;
+                }
+                j.tick(ts, true)?;
+                *last_journal_status.lock().unwrap() = j.status();
+                last_journal_degraded.store(j.degraded(), Ordering::Relaxed);
+            } else if let Some(tx) = seal_tx.as_ref() {
+                for (m, rows) in sealed {
+                    let est = estimate_rows_bytes(&rows);
+                    queued_bytes.fetch_add(est, Ordering::Relaxed);
+                    tx.send(SealJob { minute: m, rows, stamp: ts, est_bytes: est, finish: false })?;
+                }
+                tx.send(SealJob { minute: 0, rows: Vec::new(), stamp: ts, est_bytes: 0, finish: true })?;
             }
-            journal.tick(ts, true)?;
             Ok(())
         })()
     } else {
         Ok(())
     };
-    let final_result = outcome.and(flush);
+    drop(seal_tx);
+    if let Some(h) = seal_handle {
+        let _ = h.join();
+    }
+    let worker_err = seal_err.lock().unwrap().take().map(|e| anyhow::anyhow!(e));
+    let final_result = outcome.and(flush).and(match worker_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    });
     sample.report(
         &acc,
-        journal.status(),
-        journal.degraded(),
+        last_journal_status.lock().unwrap().clone(),
+        last_journal_degraded.load(Ordering::Relaxed),
         &counters,
         &state,
         if final_result.is_ok() {

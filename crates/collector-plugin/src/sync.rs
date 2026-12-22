@@ -359,89 +359,116 @@ impl SyncEngine {
         ep: &ShardEndpoint,
         token: &str,
         ranges: Vec<PullRange>,
-        exclude_ids: Vec<String>,
+        mut exclude_ids: Vec<String>,
         tier: PullTier,
         is_live_core: bool,
         allowed_symbols: Option<&HashSet<String>>,
         ts_ms: u64,
         rep: &mut ShardSyncReport,
     ) -> Result<()> {
-        let snap = budget::snapshot(&db.conn, &self.cfg.bandwidth, ts_ms)?;
-        let Some(allowed_bytes) =
-            budget::max_allowed_payload(&snap, is_live_core, self.cfg.bandwidth.core_reserve_bytes)
-        else {
-            for r in &ranges {
-                let _ = db.record_gap(
-                    ep.shard,
-                    &r.lane,
-                    r.start_ms,
-                    r.end_ms,
-                    "budget_deferred",
-                    Some("24h_mobile_budget_guard"),
-                    ts_ms,
-                );
-                rep.segments_deferred += 1;
-                rep.gaps_recorded += 1;
-            }
-            return Ok(());
-        };
-        let max_payload_bytes = SOFT_PACK_PAYLOAD_BYTES
-            .min(allowed_bytes)
-            .min(HARD_PACK_PAYLOAD_BYTES)
-            .max(1);
-        self.seq += 1;
-        let pull_req = PullRequest {
-            schema_version: 1,
-            shard: ep.shard,
-            request_id: format!("p-{ts_ms}-{}", self.seq),
-            max_payload_bytes,
-            max_segments: SOFT_PACK_MAX_SEGMENTS,
-            max_duration_ms: MAX_PACK_DURATION_MS,
-            tier,
-            include_prior_boots: true,
-            ranges: ranges.clone(),
-            exclude_ids,
-            continuation: None,
-        };
-        let req_bytes = serde_json::to_vec(&pull_req)?;
-        let url = format!("{}/v4/pull", ep.url.trim_end_matches('/'));
-        let tx_total = 220u64 + url.len() as u64 + req_bytes.len() as u64;
-        rep.bytes_tx += tx_total;
+        let max_packs = if is_live_core { 8usize } else { 4usize };
+        let mut continuation: Option<collector_proto::PullCursor> = None;
+        for _pack_idx in 0..max_packs {
+            let snap = budget::snapshot(&db.conn, &self.cfg.bandwidth, ts_ms)?;
+            let Some(allowed_bytes) =
+                budget::max_allowed_payload(&snap, is_live_core, self.cfg.bandwidth.core_reserve_bytes)
+            else {
+                for r in &ranges {
+                    let _ = db.record_gap(
+                        ep.shard,
+                        &r.lane,
+                        r.start_ms,
+                        r.end_ms,
+                        "budget_deferred",
+                        Some("24h_mobile_budget_guard"),
+                        ts_ms,
+                    );
+                    rep.segments_deferred += 1;
+                    rep.gaps_recorded += 1;
+                }
+                return Ok(());
+            };
+            let max_payload_bytes = SOFT_PACK_PAYLOAD_BYTES
+                .min(allowed_bytes)
+                .min(HARD_PACK_PAYLOAD_BYTES)
+                .max(1);
+            self.seq += 1;
+            let pull_req = PullRequest {
+                schema_version: 1,
+                shard: ep.shard,
+                request_id: format!("p-{ts_ms}-{}", self.seq),
+                max_payload_bytes,
+                max_segments: SOFT_PACK_MAX_SEGMENTS,
+                max_duration_ms: MAX_PACK_DURATION_MS,
+                tier,
+                include_prior_boots: true,
+                ranges: ranges.clone(),
+                exclude_ids: exclude_ids.iter().take(256).cloned().collect(),
+                continuation: continuation.clone(),
+            };
+            let req_bytes = serde_json::to_vec(&pull_req)?;
+            let url = format!("{}/v4/pull", ep.url.trim_end_matches('/'));
+            let tx_total = 220u64 + url.len() as u64 + req_bytes.len() as u64;
+            rep.bytes_tx += tx_total;
 
-        let resp = match self
-            .client
-            .post(&url)
-            .bearer_auth(token)
-            .header("Content-Type", "application/json")
-            .body(req_bytes)
-            .send()
-        {
-            Ok(r) => r,
-            Err(e) => {
+            let resp = match self
+                .client
+                .post(&url)
+                .bearer_auth(token)
+                .header("Content-Type", "application/json")
+                .body(req_bytes)
+                .send()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = budget::record_transfer(
+                        &db.conn,
+                        ts_ms,
+                        ep.shard,
+                        "/v4/pull",
+                        tx_total,
+                        0,
+                        false,
+                        None,
+                        Some("pull_connect_error"),
+                    );
+                    self.bump_backoff(ep.shard, ts_ms, None);
+                    rep.error = Some(format!("pull connect: {e}"));
+                    return Err(e.into());
+                }
+            };
+            let code = resp.status().as_u16();
+            let rx_hdr = estimate_header_bytes(resp.headers());
+            let retry_after_s = parse_retry_after(resp.headers());
+            if code != 200 {
+                let mut err_body = Vec::new();
+                let _ = resp.take(4096).read_to_end(&mut err_body);
+                let rx_total = rx_hdr + err_body.len() as u64;
+                rep.bytes_rx += rx_total;
                 let _ = budget::record_transfer(
                     &db.conn,
                     ts_ms,
                     ep.shard,
                     "/v4/pull",
                     tx_total,
-                    0,
+                    rx_total,
                     false,
-                    None,
-                    Some("pull_connect_error"),
+                    Some(code),
+                    Some("pull_http_error"),
                 );
-                self.bump_backoff(ep.shard, ts_ms, None);
-                rep.error = Some(format!("pull connect: {e}"));
-                return Err(e.into());
+                if code == 429 || code == 503 {
+                    self.bump_backoff(ep.shard, ts_ms, retry_after_s);
+                }
+                rep.error = Some(format!("pull HTTP {code}"));
+                return Ok(());
             }
-        };
-        let code = resp.status().as_u16();
-        let rx_hdr = estimate_header_bytes(resp.headers());
-        let retry_after_s = parse_retry_after(resp.headers());
-        if code != 200 {
-            let mut err_body = Vec::new();
-            let _ = resp.take(4096).read_to_end(&mut err_body);
-            let rx_total = rx_hdr + err_body.len() as u64;
+
+            // Stream OBC4 frames directly with strict hard-budget cap on body bytes.
+            let cap_reader = resp.take(allowed_bytes.saturating_add(256 * 1024) + 1);
+            let outcome = read_pack_stream(&mut std::io::BufReader::with_capacity(64 * 1024, cap_reader));
+            let rx_total = rx_hdr + outcome.wire_bytes;
             rep.bytes_rx += rx_total;
+            let stream_ok = outcome.stream_error.is_none() && outcome.summary.is_some();
             let _ = budget::record_transfer(
                 &db.conn,
                 ts_ms,
@@ -449,154 +476,149 @@ impl SyncEngine {
                 "/v4/pull",
                 tx_total,
                 rx_total,
-                false,
-                Some(code),
-                Some("pull_http_error"),
+                stream_ok,
+                Some(200),
+                outcome.stream_error.as_deref(),
             );
-            if code == 429 || code == 503 {
-                self.bump_backoff(ep.shard, ts_ms, retry_after_s);
-            }
-            rep.error = Some(format!("pull HTTP {code}"));
-            return Ok(());
-        }
 
-        // Stream OBC4 frames directly with strict hard-budget cap on body bytes.
-        let cap_reader = resp.take(allowed_bytes.saturating_add(256 * 1024) + 1);
-        let outcome = read_pack_stream(&mut std::io::BufReader::with_capacity(64 * 1024, cap_reader));
-        let rx_total = rx_hdr + outcome.wire_bytes;
-        rep.bytes_rx += rx_total;
-        let stream_ok = outcome.stream_error.is_none() && outcome.summary.is_some();
-        let _ = budget::record_transfer(
-            &db.conn,
-            ts_ms,
-            ep.shard,
-            "/v4/pull",
-            tx_total,
-            rx_total,
-            stream_ok,
-            Some(200),
-            outcome.stream_error.as_deref(),
-        );
-
-        if let Some(m) = &outcome.manifest {
-            if let Err(e) = validate_manifest_frame(m, ep.shard) {
-                rep.error = Some(format!("manifest invalid: {e}"));
-                return Err(e);
-            }
-            let _ = db.store_manifest(m, &serde_json::to_string(m)?, ts_ms);
-        }
-
-        // Commit every completely verified segment individually (partial progress survives!).
-        for (hdr, gz) in &outcome.segments {
-            match db.ingest_segment(hdr, gz, allowed_symbols, now_ms()) {
-                Ok(IngestOutcome::Accepted { rows }) => {
-                    rep.segments_accepted += 1;
-                    rep.rows_ingested += rows as u64;
+            if let Some(m) = &outcome.manifest {
+                if let Err(e) = validate_manifest_frame(m, ep.shard) {
+                    rep.error = Some(format!("manifest invalid: {e}"));
+                    return Err(e);
                 }
-                Ok(IngestOutcome::Duplicate) => {
-                    rep.segments_duplicate += 1;
-                }
-                Err(e) => {
-                    let _ = db.record_gap(
-                        ep.shard,
-                        &hdr.lane,
-                        hdr.start_ms,
-                        hdr.end_ms,
-                        "corrupt_rejected",
-                        Some(&format!("{e:#}")),
-                        now_ms(),
-                    );
-                    rep.gaps_recorded += 1;
-                    rep.error = Some(format!("segment rejected: {e:#}"));
-                }
+                let _ = db.store_manifest(m, &serde_json::to_string(m)?, ts_ms);
             }
-        }
 
-        for err_frame in &outcome.errors {
-            if err_frame.code == "evicted_mid_pack" {
-                rep.segments_evicted += 1;
-                if let (Some(lane), Some(s)) = (&err_frame.lane, err_frame.start_ms) {
-                    let _ = db.record_gap(
-                        ep.shard,
-                        lane,
-                        s,
-                        s + collector_proto::lane_cadence_ms(lane).unwrap_or(MINUTE_MS),
-                        "evicted_mid_pack",
-                        Some(&err_frame.message),
-                        ts_ms,
-                    );
-                    rep.gaps_recorded += 1;
-                }
-            }
-        }
-
-        if let Some(summary) = &outcome.summary {
-            for ro in &summary.ranges {
-                match ro.status {
-                    RangeStatus::Evicted => {
-                        for m in &ro.missing_intervals {
-                            let _ = db.record_gap(
-                                ep.shard,
-                                &ro.lane,
-                                m.start_ms,
-                                m.end_ms,
-                                "evicted_host",
-                                ro.evicted_reason.as_deref(),
-                                ts_ms,
-                            );
-                            rep.gaps_recorded += 1;
+            // Commit every completely verified segment individually (partial progress survives!).
+            for (hdr, gz) in &outcome.segments {
+                match db.ingest_segment(hdr, gz, allowed_symbols, now_ms()) {
+                    Ok(IngestOutcome::Accepted { rows }) => {
+                        rep.segments_accepted += 1;
+                        rep.rows_ingested += rows as u64;
+                        if exclude_ids.len() < 256 {
+                            exclude_ids.push(hdr.id.clone());
                         }
                     }
-                    RangeStatus::Unavailable => {
-                        for m in &ro.missing_intervals {
-                            let _ = db.record_gap(
-                                ep.shard,
-                                &ro.lane,
-                                m.start_ms,
-                                m.end_ms,
-                                "server_unavailable",
-                                None,
-                                ts_ms,
-                            );
-                            rep.gaps_recorded += 1;
+                    Ok(IngestOutcome::Duplicate) => {
+                        rep.segments_duplicate += 1;
+                        if exclude_ids.len() < 256 {
+                            exclude_ids.push(hdr.id.clone());
                         }
                     }
-                    RangeStatus::Deferred => {
-                        for m in &ro.missing_intervals {
-                            let _ = db.record_gap(
-                                ep.shard,
-                                &ro.lane,
-                                m.start_ms,
-                                m.end_ms,
-                                "budget_deferred",
-                                ro.evicted_reason.as_deref(),
-                                ts_ms,
-                            );
-                            rep.segments_deferred += 1;
-                            rep.gaps_recorded += 1;
-                        }
+                    Err(e) => {
+                        let _ = db.record_gap(
+                            ep.shard,
+                            &hdr.lane,
+                            hdr.start_ms,
+                            hdr.end_ms,
+                            "corrupt_rejected",
+                            Some(&format!("{e:#}")),
+                            now_ms(),
+                        );
+                        rep.gaps_recorded += 1;
+                        rep.error = Some(format!("segment rejected: {e:#}"));
                     }
-                    RangeStatus::Partial => {
-                        for m in &ro.missing_intervals {
-                            let _ = db.record_gap(
-                                ep.shard,
-                                &ro.lane,
-                                m.start_ms,
-                                m.end_ms,
-                                "not_received",
-                                ro.evicted_reason.as_deref(),
-                                ts_ms,
-                            );
-                            rep.gaps_recorded += 1;
-                        }
-                    }
-                    _ => {}
                 }
             }
-        }
 
-        if let Some(err) = outcome.stream_error {
-            rep.error = Some(err);
+            for err_frame in &outcome.errors {
+                if err_frame.code == "evicted_mid_pack" {
+                    rep.segments_evicted += 1;
+                    if let (Some(lane), Some(s)) = (&err_frame.lane, err_frame.start_ms) {
+                        let _ = db.record_gap(
+                            ep.shard,
+                            lane,
+                            s,
+                            s + collector_proto::lane_cadence_ms(lane).unwrap_or(MINUTE_MS),
+                            "evicted_mid_pack",
+                            Some(&err_frame.message),
+                            ts_ms,
+                        );
+                        rep.gaps_recorded += 1;
+                    }
+                }
+            }
+
+            let mut next_cursor = None;
+            if let Some(summary) = &outcome.summary {
+                for ro in &summary.ranges {
+                    match ro.status {
+                        RangeStatus::Evicted => {
+                            for m in &ro.missing_intervals {
+                                let _ = db.record_gap(
+                                    ep.shard,
+                                    &ro.lane,
+                                    m.start_ms,
+                                    m.end_ms,
+                                    "evicted_host",
+                                    ro.evicted_reason.as_deref(),
+                                    ts_ms,
+                                );
+                                rep.gaps_recorded += 1;
+                            }
+                        }
+                        RangeStatus::Unavailable => {
+                            for m in &ro.missing_intervals {
+                                let _ = db.record_gap(
+                                    ep.shard,
+                                    &ro.lane,
+                                    m.start_ms,
+                                    m.end_ms,
+                                    "server_unavailable",
+                                    None,
+                                    ts_ms,
+                                );
+                                rep.gaps_recorded += 1;
+                            }
+                        }
+                        RangeStatus::Deferred => {
+                            for m in &ro.missing_intervals {
+                                let _ = db.record_gap(
+                                    ep.shard,
+                                    &ro.lane,
+                                    m.start_ms,
+                                    m.end_ms,
+                                    "budget_deferred",
+                                    ro.evicted_reason.as_deref(),
+                                    ts_ms,
+                                );
+                                rep.segments_deferred += 1;
+                                rep.gaps_recorded += 1;
+                            }
+                        }
+                        RangeStatus::Partial => {
+                            for m in &ro.missing_intervals {
+                                let _ = db.record_gap(
+                                    ep.shard,
+                                    &ro.lane,
+                                    m.start_ms,
+                                    m.end_ms,
+                                    "not_received",
+                                    ro.evicted_reason.as_deref(),
+                                    ts_ms,
+                                );
+                                rep.gaps_recorded += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if summary.truncated && summary.continuation.is_some() && summary.segments_sent > 0 {
+                    next_cursor = summary.continuation.clone();
+                }
+            }
+
+            if let Some(err) = outcome.stream_error {
+                rep.error = Some(err);
+                break;
+            }
+            if let Some(cur) = next_cursor {
+                continuation = Some(cur);
+                // Pace gently to honor host 1 req / 200ms limit.
+                std::thread::sleep(Duration::from_millis(220));
+                continue;
+            }
+            break;
         }
         Ok(())
     }

@@ -1,0 +1,11 @@
+{
+  "schema": "openbot-v3-rollback-verify-v1",
+  "passed": true,
+  "segment_id": "minute-1800000000000-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-000001-8d2fb5f547e189c2a6e68a084e290f8b34b38bcef9bca0371eaaa521412734ee.jsonl.gz",
+  "segment_bytes": 542,
+  "rows_ingested": 1,
+  "receipts": 1,
+  "rows": 1,
+  "integrity_check": "ok",
+  "scope": "Single-part V4 segment named with V3 minute-*.jsonl.gz format containing V4 optional JSON fields."
+}

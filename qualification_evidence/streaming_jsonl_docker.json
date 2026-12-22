@@ -1,0 +1,25 @@
+{
+  "schema": "openbot-v4-streaming-jsonl-docker-v1",
+  "passed": true,
+  "elapsed_ms": 10405,
+  "lines": 82720,
+  "output_bytes": 58105457,
+  "cgroup_memory_peak_bytes": 5218304,
+  "cgroup_memory_peak_MiB": 4.98,
+  "cgroup_memory_max_bytes": 268435456,
+  "meta": {
+    "boots": [
+      "11111111111111111111111111111111"
+    ],
+    "cross_boot_overlap": false,
+    "end_ms": 9999999999999,
+    "generation": 320,
+    "lane": "flow",
+    "production_routable": false,
+    "row_count": 82720,
+    "schema": "openbot-plugin-range-jsonl-meta-v1",
+    "start_ms": 0,
+    "symbol": null,
+    "truncated": false
+  }
+}

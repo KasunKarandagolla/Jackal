@@ -76,6 +76,9 @@ enum Command {
         levels: bool,
         #[arg(long, default_value_t = 1000)]
         limit: usize,
+        /// Output format: `json` (single envelope with summary) or `jsonl` (constant-memory stream).
+        #[arg(long, default_value = "json")]
+        format: String,
     },
     /// Export an immutable canonical snapshot + receipt-digest manifest.
     ExportSnapshot {
@@ -141,11 +144,27 @@ fn main() -> Result<()> {
             let rep = consumer::coverage_report(&db, &lane, start_ms, end_ms, symbol.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
         }
-        Command::Range { lane, symbol, start_ms, end_ms, levels, limit } => {
+        Command::Range { lane, symbol, start_ms, end_ms, levels, limit, format } => {
             let db_path = resolve_db_path(cli.config.as_deref(), cli.db)?;
             let db = PluginDb::open_readonly(&db_path)?;
-            let rep = consumer::range_query(&db, &lane, symbol.as_deref(), start_ms, end_ms, levels, limit)?;
-            println!("{}", serde_json::to_string_pretty(&rep)?);
+            if format == "jsonl" {
+                let stdout = std::io::stdout();
+                let mut w = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+                let meta = consumer::range_query_jsonl(
+                    &db,
+                    &lane,
+                    symbol.as_deref(),
+                    start_ms,
+                    end_ms,
+                    levels,
+                    if limit == 0 { None } else { Some(limit) },
+                    &mut w,
+                )?;
+                eprintln!("{}", serde_json::to_string(&meta)?);
+            } else {
+                let rep = consumer::range_query(&db, &lane, symbol.as_deref(), start_ms, end_ms, levels, limit)?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
         }
         Command::ExportSnapshot { lane, symbol, start_ms, end_ms, levels, out } => {
             let db_path = resolve_db_path(cli.config.as_deref(), cli.db)?;

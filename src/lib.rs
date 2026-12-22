@@ -185,7 +185,16 @@ pub fn shard_for(symbol: &str) -> usize {
 }
 
 pub fn manifest_hash(s: &[Spec]) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(s)?)))
+    // Exclude runtime metadata_epoch so daily re-checks of an unchanged universe
+    // produce an identical digest regardless of epoch counter.
+    let normalized: Vec<Spec> = s
+        .iter()
+        .map(|spec| Spec {
+            metadata_epoch: 0,
+            ..spec.clone()
+        })
+        .collect();
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&normalized)?)))
 }
 
 #[derive(Debug, Deserialize)]

@@ -279,6 +279,7 @@ fn summarize_quality(records: &[Record]) -> (QualityStatus, bool, u32) {
 }
 
 impl TierStore {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(root: PathBuf, boot: String, focus: Focus) -> Result<Self> {
         Self::new_with_catalog(root, boot, focus, Arc::new(Mutex::new(SharedCatalog::default())))
     }
@@ -330,6 +331,7 @@ impl TierStore {
         self.publish_catalog();
     }
 
+    #[allow(dead_code)]
     pub fn catalog_handle(&self) -> CatalogHandle {
         self.catalog.clone()
     }
@@ -387,6 +389,7 @@ impl TierStore {
         }
     }
 
+    #[allow(dead_code)]
     pub fn host_state(&self) -> HostPressureState {
         self.host_state
     }

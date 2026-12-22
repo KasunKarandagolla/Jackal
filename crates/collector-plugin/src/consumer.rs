@@ -211,10 +211,11 @@ pub fn range_query(
 ) -> Result<Value> {
     let gen = db.generation()?;
     let (rows, truncated) = db.query_rows(lane, symbol, start_ms, end_ms, include_levels, limit)?;
+    let part_map = db.part_completeness_map(lane, start_ms, end_ms)?;
     let boots: BTreeSet<String> = rows.iter().map(|r| r.boot_id.clone()).collect();
     let cross_boot = boots.len() > 1;
     let summary = if let Some(_sym) = symbol {
-        Some(summarize_exact_rows(&rows, start_ms, end_ms))
+        Some(summarize_exact_rows_with_parts(&rows, start_ms, end_ms, Some(&part_map)))
     } else {
         None
     };
@@ -241,6 +242,51 @@ pub fn range_query(
     }))
 }
 
+/// Constant-memory streaming NDJSON export for large 517-symbol broad scans.
+/// Writes one JSON object per row directly to `writer` without buffering `Vec<Value>`.
+pub fn range_query_jsonl<W: Write>(
+    db: &PluginDb,
+    lane: &str,
+    symbol: Option<&str>,
+    start_ms: u64,
+    end_ms: u64,
+    include_levels: bool,
+    limit: Option<usize>,
+    writer: &mut W,
+) -> Result<Value> {
+    let gen = db.generation()?;
+    let mut boots = BTreeSet::new();
+    let (emitted, truncated) = db.stream_rows(
+        lane,
+        symbol,
+        start_ms,
+        end_ms,
+        include_levels,
+        limit,
+        |r| {
+            boots.insert(r.boot_id.clone());
+            let obj = row_to_json(&r, include_levels);
+            serde_json::to_writer(&mut *writer, &obj)?;
+            writer.write_all(b"\n")?;
+            Ok(())
+        },
+    )?;
+    writer.flush()?;
+    Ok(json!({
+        "schema": "openbot-plugin-range-jsonl-meta-v1",
+        "generation": gen,
+        "lane": lane,
+        "symbol": symbol,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "row_count": emitted,
+        "truncated": truncated,
+        "boots": boots,
+        "cross_boot_overlap": boots.len() > 1,
+        "production_routable": false,
+    }))
+}
+
 pub fn export_snapshot(
     db: &PluginDb,
     lane: &str,
@@ -250,9 +296,8 @@ pub fn export_snapshot(
     include_levels: bool,
     out_path: &Path,
 ) -> Result<Value> {
+    use sha2::{Digest, Sha256};
     let gen = db.generation()?;
-    let (rows, truncated) = db.query_rows(lane, symbol, start_ms, end_ms, include_levels, 500_000)?;
-    ensure!(!truncated, "snapshot row cap exceeded");
 
     // Capture exact receipt digests linked to this snapshot window.
     let mut rc_stmt = db.conn.prepare(
@@ -269,16 +314,28 @@ pub fn export_snapshot(
         receipt_digests.push(json!({"id": id, "sha256": bytes_to_hex(&sha)}));
     }
 
+    // Stream rows directly through SHA-256 + GzEncoder (O(1) RAM, zero giant buffer!).
     let tmp_path = out_path.with_extension("v4tmp");
-    let mut raw_bytes = Vec::new();
-    for r in &rows {
-        let line = serde_json::to_vec(&row_to_json(r, include_levels))?;
-        raw_bytes.extend_from_slice(&line);
-        raw_bytes.push(b'\n');
-    }
-    let canonical_sha = sha256_hex(&raw_bytes);
+    let mut hasher = Sha256::new();
     let mut gz = GzEncoder::new(File::create(&tmp_path)?, Compression::fast());
-    gz.write_all(&raw_bytes)?;
+    let (row_count, truncated) = db.stream_rows(
+        lane,
+        symbol,
+        start_ms,
+        end_ms,
+        include_levels,
+        Some(500_000),
+        |r| {
+            let line = serde_json::to_vec(&row_to_json(&r, include_levels))?;
+            hasher.update(&line);
+            hasher.update(b"\n");
+            gz.write_all(&line)?;
+            gz.write_all(b"\n")?;
+            Ok(())
+        },
+    )?;
+    ensure!(!truncated, "snapshot row cap exceeded");
+    let canonical_sha = format!("{:x}", hasher.finalize());
     let f = gz.finish()?;
     f.sync_all()?;
     drop(f);
@@ -293,7 +350,7 @@ pub fn export_snapshot(
         "symbol": symbol,
         "start_ms": start_ms,
         "end_ms": end_ms,
-        "row_count": rows.len(),
+        "row_count": row_count,
         "canonical_jsonl_sha256": canonical_sha,
         "snapshot_file_sha256": file_sha,
         "snapshot_file_bytes": disk_bytes.len(),
@@ -353,13 +410,29 @@ fn row_to_json(r: &StoredRow, include_levels: bool) -> Value {
     v
 }
 
-/// Exact integer summary across `rows` (computes 70% occupied-bin value area with lower tie).
+/// Exact integer summary across `rows`:
+/// - Deduplicates immutable correction revisions (latest `revision` per `(shard, boot, lane, sym, start, part)`).
+/// - Uses checked `u128`/`i128` arithmetic (zero silent wrapping or saturation).
+/// - Refuses silent blending across mixed price/qty grids or overlapping boots (`totals_valid: false`).
+/// - Verifies multi-part completeness when `expected_parts` metadata is supplied.
 pub fn summarize_exact_rows(rows: &[StoredRow], start_ms: u64, end_ms: u64) -> Value {
+    summarize_exact_rows_with_parts(rows, start_ms, end_ms, None)
+}
+
+pub fn summarize_exact_rows_with_parts(
+    rows: &[StoredRow],
+    start_ms: u64,
+    end_ms: u64,
+    part_completeness: Option<&BTreeMap<(u8, String, u64), (u16, u16)>>,
+) -> Value {
     if rows.is_empty() {
         return json!({
             "quality": "unavailable",
+            "totals_valid": false,
             "expected_minutes": (end_ms - start_ms) / MINUTE_MS,
             "observed_minutes": 0,
+            "revisions_superseded": 0,
+            "missing_parts": 0,
             "buy": null,
             "sell": null,
             "delta": null,
@@ -368,6 +441,96 @@ pub fn summarize_exact_rows(rows: &[StoredRow], start_ms: u64, end_ms: u64) -> V
             "profile": null,
         });
     }
+
+    // 1. Deduplicate correction revisions: keep ONLY highest `revision` per logical part.
+    let mut latest: BTreeMap<(u8, &str, &str, &str, u64, u16), &StoredRow> = BTreeMap::new();
+    let mut superseded = 0u64;
+    for r in rows {
+        let key = (r.shard, r.boot_id.as_str(), r.lane.as_str(), r.symbol.as_str(), r.start_ms, r.part);
+        match latest.get(&key) {
+            Some(prev) => {
+                superseded += 1;
+                if r.revision > prev.revision {
+                    latest.insert(key, r);
+                }
+            }
+            None => {
+                latest.insert(key, r);
+            }
+        }
+    }
+    let dedup_rows: Vec<&StoredRow> = latest.into_values().collect();
+
+    // 2. Detect cross-boot overlap (same symbol & overlapping [start_ms, end_ms) across distinct boots).
+    let boots: BTreeSet<&str> = dedup_rows.iter().map(|r| r.boot_id.as_str()).collect();
+    let mut cross_boot_overlap = false;
+    if boots.len() > 1 {
+        let mut by_sym: BTreeMap<&str, Vec<(u64, u64, &str)>> = BTreeMap::new();
+        for r in &dedup_rows {
+            by_sym
+                .entry(r.symbol.as_str())
+                .or_default()
+                .push((r.start_ms, r.start_ms.saturating_add(r.interval_ms), r.boot_id.as_str()));
+        }
+        for spans in by_sym.values_mut() {
+            spans.sort_unstable();
+            for i in 1..spans.len() {
+                if spans[i].0 < spans[i - 1].1 && spans[i].2 != spans[i - 1].2 {
+                    cross_boot_overlap = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Detect incomplete multi-part splits using receipt-level distinct part counts
+    //    (accurate even when querying a single symbol that lives in only one part).
+    let mut missing_parts = 0u64;
+    if let Some(pc_map) = part_completeness {
+        let mut checked_windows: BTreeSet<(u8, String, u64)> = BTreeSet::new();
+        for r in &dedup_rows {
+            checked_windows.insert((r.shard, r.boot_id.clone(), r.start_ms));
+        }
+        for k in &checked_windows {
+            if let Some(&(exp, present)) = pc_map.get(k) {
+                if present < exp {
+                    missing_parts += (exp - present) as u64;
+                }
+            }
+        }
+    }
+
+    // 4. Reject silent cross-boot overlap summation (return explicit per-boot breakdown instead!).
+    if cross_boot_overlap {
+        let mut per_boot: BTreeMap<String, Value> = BTreeMap::new();
+        for b in &boots {
+            let sub: Vec<StoredRow> = dedup_rows
+                .iter()
+                .filter(|r| r.boot_id == *b)
+                .map(|r| (*r).clone())
+                .collect();
+            per_boot.insert((*b).to_owned(), summarize_exact_rows_with_parts(&sub, start_ms, end_ms, part_completeness));
+        }
+        return json!({
+            "quality": "cross_boot_overlap",
+            "totals_valid": false,
+            "cross_boot_overlap": true,
+            "expected_minutes": (end_ms - start_ms) / MINUTE_MS,
+            "revisions_superseded": superseded,
+            "missing_parts": missing_parts,
+            "boots": boots,
+            "per_boot_summaries": per_boot,
+            "buy": null,
+            "sell": null,
+            "delta": null,
+            "quote": null,
+            "vwap_fraction": null,
+            "profile": null,
+        });
+    }
+
+    // 5. Checked arithmetic + mixed-grid guard.
+    let first = dedup_rows[0];
     let mut buy = 0u128;
     let mut sell = 0u128;
     let mut quote = 0u128;
@@ -376,16 +539,36 @@ pub fn summarize_exact_rows(rows: &[StoredRow], start_ms: u64, end_ms: u64) -> V
     let mut off_tick = 0u64;
     let mut levels: BTreeMap<u64, (u128, u128, u64)> = BTreeMap::new();
     let mut prof_ok = true;
-    let mut contiguous = true;
-    let mut boots = BTreeSet::new();
-    for r in rows {
-        boots.insert(r.boot_id.as_str());
-        buy = buy.saturating_add(r.buy);
-        sell = sell.saturating_add(r.sell);
-        quote = quote.saturating_add(r.quote);
-        count = count.saturating_add(r.count);
+    let mut contiguous = missing_parts == 0;
+    let mut mixed_grid = false;
+    let mut overflow = false;
+    for r in &dedup_rows {
+        if r.price_scale != first.price_scale
+            || r.qty_scale != first.qty_scale
+            || r.tick_units != first.tick_units
+        {
+            mixed_grid = true;
+            break;
+        }
+        match (
+            buy.checked_add(r.buy),
+            sell.checked_add(r.sell),
+            quote.checked_add(r.quote),
+            count.checked_add(r.count),
+        ) {
+            (Some(nb), Some(ns), Some(nq), Some(nc)) => {
+                buy = nb;
+                sell = ns;
+                quote = nq;
+                count = nc;
+            }
+            _ => {
+                overflow = true;
+                break;
+            }
+        }
         observed += r.observed_minutes as u64;
-        off_tick += r.off_order_tick_count;
+        off_tick = off_tick.saturating_add(r.off_order_tick_count);
         if r.quality != QualityStatus::ObservedContiguous
             && r.quality != QualityStatus::Complete
             && r.quality != QualityStatus::VerifiedZeroTrade
@@ -396,16 +579,49 @@ pub fn summarize_exact_rows(rows: &[StoredRow], start_ms: u64, end_ms: u64) -> V
         if r.profile_available {
             for &(p, b, s, n) in &r.levels {
                 let e = levels.entry(p).or_default();
-                e.0 = e.0.saturating_add(b);
-                e.1 = e.1.saturating_add(s);
-                e.2 = e.2.saturating_add(n);
+                match (e.0.checked_add(b), e.1.checked_add(s), e.2.checked_add(n)) {
+                    (Some(lb), Some(ls), Some(ln)) => {
+                        e.0 = lb;
+                        e.1 = ls;
+                        e.2 = ln;
+                    }
+                    _ => {
+                        overflow = true;
+                        break;
+                    }
+                }
+            }
+            if overflow {
+                break;
             }
         }
     }
+
+    if mixed_grid || overflow {
+        return json!({
+            "quality": if mixed_grid { "mixed_grid" } else { "arithmetic_overflow" },
+            "totals_valid": false,
+            "cross_boot_overlap": false,
+            "expected_minutes": (end_ms - start_ms) / MINUTE_MS,
+            "observed_minutes": observed,
+            "revisions_superseded": superseded,
+            "missing_parts": missing_parts,
+            "buy": null,
+            "sell": null,
+            "delta": null,
+            "quote": null,
+            "vwap_fraction": null,
+            "profile": null,
+        });
+    }
+
     let expected = (end_ms - start_ms) / MINUTE_MS;
     contiguous &= observed == expected && boots.len() == 1;
-    let delta = buy as i128 - sell as i128;
-    let total = buy.saturating_add(sell);
+    let delta_str = match (i128::try_from(buy), i128::try_from(sell)) {
+        (Ok(bi), Ok(si)) => bi.checked_sub(si).map(|d| d.to_string()),
+        _ => None,
+    };
+    let total = buy.checked_add(sell);
     let profile = if prof_ok && !levels.is_empty() {
         compute_value_area(&levels.into_iter().map(|(p, (b, s, n))| (p, b, s, n)).collect::<Vec<_>>(), 70)
     } else {
@@ -413,16 +629,19 @@ pub fn summarize_exact_rows(rows: &[StoredRow], start_ms: u64, end_ms: u64) -> V
     };
     json!({
         "quality": if contiguous { "observed_contiguous_not_reconciled" } else { "partial" },
-        "cross_boot_overlap": boots.len() > 1,
+        "totals_valid": delta_str.is_some() && total.is_some(),
+        "cross_boot_overlap": false,
         "expected_minutes": expected,
         "observed_minutes": observed,
+        "revisions_superseded": superseded,
+        "missing_parts": missing_parts,
         "buy": buy.to_string(),
         "sell": sell.to_string(),
-        "delta": delta.to_string(),
+        "delta": delta_str,
         "quote": quote.to_string(),
         "count": count,
         "off_order_tick_count": off_tick,
-        "vwap_fraction": if total > 0 { json!([quote.to_string(), total.to_string()]) } else { Value::Null },
+        "vwap_fraction": match total { Some(t) if t > 0 => json!([quote.to_string(), t.to_string()]), _ => Value::Null },
         "profile": profile,
     })
 }

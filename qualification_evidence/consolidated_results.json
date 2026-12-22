@@ -1,0 +1,77 @@
+{
+  "dedup_cross_boot_multipart_streaming": {
+    "checked_overflow_guard_verified": true,
+    "cross_boot_overlap_refuses_silent_sum": true,
+    "daily_scoped_lineage_and_rev_dedup": true,
+    "mixed_grid_guard_verified": true,
+    "multipart_missing_detected": true,
+    "passed": true,
+    "revision_dedup_verified": true,
+    "streaming_jsonl_verified": true
+  },
+  "profile_heavy_wal_and_disk_pressure": {
+    "db_6h_bytes": {
+      "benchmark": 1335296,
+      "flow": 7909376,
+      "profile": 12402688,
+      "total": 21647360
+    },
+    "disk_pressure_pruned_rows": 50352,
+    "elapsed_ms": 18894,
+    "expired_local_gaps_recorded": 3,
+    "fits_1536MiB_soft_disk_budget": true,
+    "note": "Synthetic Zipfian 12-475 bin profile distribution (incompressible random u128 qty slightly overstates realistic market bytes).",
+    "passed": true,
+    "projected_day_MB": {
+      "benchmark": 5.34,
+      "flow": 31.64,
+      "profile": 49.61,
+      "total_per_day": 86.59
+    },
+    "projected_v4_steady_state_MB_7d_3d_3d_14d": 415.72,
+    "retention_events_disk_pressure": 3,
+    "sample_window_hours": 6,
+    "wal_bytes_after_release_checkpoint": 0,
+    "wal_bytes_while_pinned": 99292032,
+    "wire_6h_bytes": {
+      "benchmark": 619421,
+      "flow": 2095946,
+      "profile": 4044547
+    }
+  },
+  "real_universe_and_four_symbols": {
+    "btcusdt_shard": 1,
+    "ethusdt_shard": 0,
+    "false_quarantines": 0,
+    "passed": true,
+    "real_aggtrades_replayed": 30,
+    "real_off_order_tick_preserved_exact": 10,
+    "shard0": 260,
+    "shard1": 257,
+    "total_symbols": 517,
+    "universe_sha256": "dd64cf1d22b6a0359136280084fadcf307ca55673ebe9dd459b96c7315046252",
+    "universe_sha256_epoch_stable": true
+  },
+  "schema": "openbot-v4-consolidated-qual-v1",
+  "sync_fault_budget_continuation": {
+    "budget_120_soft_135_hard_unmetered_verified": true,
+    "continuation_3packs_single_cycle": true,
+    "corrupt_sha_rejected_zero_rows": true,
+    "failed_bytes_recorded": 4617,
+    "http_429_retry_after_and_failed_bytes": true,
+    "http_503_retry_after_and_failed_bytes": true,
+    "malicious_header_len_rejected": true,
+    "mid_pack_eviction_and_partial_commit": true,
+    "passed": true,
+    "restart_persists_receipts_and_budget": true
+  },
+  "v3_rollback_segment": {
+    "boot_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "bytes": 542,
+    "id": "minute-1800000000000-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-000001-8d2fb5f547e189c2a6e68a084e290f8b34b38bcef9bca0371eaaa521412734ee.jsonl.gz",
+    "lane": "profile",
+    "path": "./qual_consolidated_out/v3_rollback/minute-1800000000000-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-000001-8d2fb5f547e189c2a6e68a084e290f8b34b38bcef9bca0371eaaa521412734ee.jsonl.gz",
+    "sha256": "8d2fb5f547e189c2a6e68a084e290f8b34b38bcef9bca0371eaaa521412734ee",
+    "start_ms": 1800000000000
+  }
+}

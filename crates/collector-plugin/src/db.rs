@@ -767,6 +767,206 @@ impl PluginDb {
         Ok((out, truncated))
     }
 
+    /// Stream rows one at a time via a closure — O(1) memory for 517-symbol broad scans.
+    pub fn stream_rows<F>(
+        &self,
+        lane: &str,
+        symbol: Option<&str>,
+        start_ms: u64,
+        end_ms: u64,
+        include_levels: bool,
+        limit: Option<usize>,
+        mut on_row: F,
+    ) -> Result<(u64, bool)>
+    where
+        F: FnMut(StoredRow) -> Result<()>,
+    {
+        ensure!(end_ms > start_ms, "end_ms must exceed start_ms");
+        let fetch_limit = limit.map(|l| (l.saturating_add(1)) as i64).unwrap_or(-1);
+        let mut emitted = 0u64;
+        let mut truncated = false;
+        let max_rows = limit.map(|l| l as u64);
+        if lane == "flow" {
+            let sql = if symbol.is_some() {
+                "SELECT shard, boot_id, symbol, start_ms, part, revision, interval_ms, observed_minutes,
+                        price_scale, qty_scale, tick_units, order_tick_units, open_u, high_u, low_u, close_u,
+                        open_ms, close_ms, buy_u, sell_u, quote_u, agg_count, first_id, last_id,
+                        off_tick_count, metadata_epoch, quality_code, verified_zero, first_recv_ms, last_recv_ms
+                 FROM flow_rows
+                 WHERE symbol=?1 AND start_ms>=?2 AND start_ms<?3
+                 ORDER BY start_ms, shard, boot_id, part, revision LIMIT ?4"
+            } else {
+                "SELECT shard, boot_id, symbol, start_ms, part, revision, interval_ms, observed_minutes,
+                        price_scale, qty_scale, tick_units, order_tick_units, open_u, high_u, low_u, close_u,
+                        open_ms, close_ms, buy_u, sell_u, quote_u, agg_count, first_id, last_id,
+                        off_tick_count, metadata_epoch, quality_code, verified_zero, first_recv_ms, last_recv_ms
+                 FROM flow_rows
+                 WHERE start_ms>=?1 AND start_ms<?2
+                 ORDER BY start_ms, symbol, shard, boot_id, part, revision LIMIT ?3"
+            };
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = if let Some(sym) = symbol {
+                stmt.query(params![sym, start_ms as i64, end_ms as i64, fetch_limit])?
+            } else {
+                stmt.query(params![start_ms as i64, end_ms as i64, fetch_limit])?
+            };
+            while let Some(r) = rows.next()? {
+                if max_rows.is_some_and(|m| emitted >= m) {
+                    truncated = true;
+                    break;
+                }
+                let boot_raw: Vec<u8> = r.get(1)?;
+                on_row(StoredRow {
+                    shard: r.get::<_, i64>(0)? as u8,
+                    boot_id: bytes_to_hex(&boot_raw),
+                    lane: "flow".into(),
+                    symbol: r.get(2)?,
+                    start_ms: r.get::<_, i64>(3)? as u64,
+                    part: r.get::<_, i64>(4)? as u16,
+                    revision: r.get::<_, i64>(5)? as u16,
+                    interval_ms: r.get::<_, i64>(6)? as u64,
+                    observed_minutes: r.get::<_, i64>(7)? as u32,
+                    price_scale: r.get::<_, i64>(8)? as u32,
+                    qty_scale: r.get::<_, i64>(9)? as u32,
+                    tick_units: decode_u64(r.get_ref(10)?)?,
+                    order_tick_units: decode_opt_u64(r.get_ref(11)?)?,
+                    open: decode_u64(r.get_ref(12)?)?,
+                    high: decode_u64(r.get_ref(13)?)?,
+                    low: decode_u64(r.get_ref(14)?)?,
+                    close: decode_u64(r.get_ref(15)?)?,
+                    open_ms: r.get::<_, i64>(16)? as u64,
+                    close_ms: r.get::<_, i64>(17)? as u64,
+                    buy: decode_u128(r.get_ref(18)?)?,
+                    sell: decode_u128(r.get_ref(19)?)?,
+                    quote: decode_u128(r.get_ref(20)?)?,
+                    count: decode_u64(r.get_ref(21)?)?,
+                    first_id: decode_u64(r.get_ref(22)?)?,
+                    last_id: decode_u64(r.get_ref(23)?)?,
+                    off_order_tick_count: r.get::<_, i64>(24)? as u64,
+                    metadata_epoch: r.get::<_, i64>(25)? as u32,
+                    quality: QualityStatus::from_code(r.get::<_, i64>(26)? as u8)
+                        .unwrap_or(QualityStatus::Unknown),
+                    verified_zero_activity: r.get::<_, i64>(27)? != 0,
+                    first_recv_ms: r.get::<_, Option<i64>>(28)?.map(|v| v as u64),
+                    last_recv_ms: r.get::<_, Option<i64>>(29)?.map(|v| v as u64),
+                    profile_available: false,
+                    levels: Vec::new(),
+                })?;
+                emitted += 1;
+            }
+        } else {
+            let sql = if symbol.is_some() {
+                "SELECT shard, boot_id, symbol, start_ms, part, revision, interval_ms, observed_minutes,
+                        price_scale, qty_scale, tick_units, order_tick_units, open_u, high_u, low_u, close_u,
+                        open_ms, close_ms, buy_u, sell_u, quote_u, agg_count, first_id, last_id,
+                        off_tick_count, metadata_epoch, quality_code, verified_zero, first_recv_ms, last_recv_ms,
+                        profile_available, levels_blob
+                 FROM profile_rows
+                 WHERE lane=?1 AND symbol=?2 AND start_ms>=?3 AND start_ms<?4
+                 ORDER BY start_ms, shard, boot_id, part, revision LIMIT ?5"
+            } else {
+                "SELECT shard, boot_id, symbol, start_ms, part, revision, interval_ms, observed_minutes,
+                        price_scale, qty_scale, tick_units, order_tick_units, open_u, high_u, low_u, close_u,
+                        open_ms, close_ms, buy_u, sell_u, quote_u, agg_count, first_id, last_id,
+                        off_tick_count, metadata_epoch, quality_code, verified_zero, first_recv_ms, last_recv_ms,
+                        profile_available, levels_blob
+                 FROM profile_rows
+                 WHERE lane=?1 AND start_ms>=?2 AND start_ms<?3
+                 ORDER BY start_ms, symbol, shard, boot_id, part, revision LIMIT ?4"
+            };
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = if let Some(sym) = symbol {
+                stmt.query(params![lane, sym, start_ms as i64, end_ms as i64, fetch_limit])?
+            } else {
+                stmt.query(params![lane, start_ms as i64, end_ms as i64, fetch_limit])?
+            };
+            while let Some(r) = rows.next()? {
+                if max_rows.is_some_and(|m| emitted >= m) {
+                    truncated = true;
+                    break;
+                }
+                let boot_raw: Vec<u8> = r.get(1)?;
+                let prof_avail = r.get::<_, i64>(30)? != 0;
+                let levels = if include_levels && prof_avail {
+                    let blob: Option<Vec<u8>> = r.get(31)?;
+                    match blob {
+                        Some(b) => decode_levels_compact(&b)?,
+                        None => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                on_row(StoredRow {
+                    shard: r.get::<_, i64>(0)? as u8,
+                    boot_id: bytes_to_hex(&boot_raw),
+                    lane: lane.into(),
+                    symbol: r.get(2)?,
+                    start_ms: r.get::<_, i64>(3)? as u64,
+                    part: r.get::<_, i64>(4)? as u16,
+                    revision: r.get::<_, i64>(5)? as u16,
+                    interval_ms: r.get::<_, i64>(6)? as u64,
+                    observed_minutes: r.get::<_, i64>(7)? as u32,
+                    price_scale: r.get::<_, i64>(8)? as u32,
+                    qty_scale: r.get::<_, i64>(9)? as u32,
+                    tick_units: decode_u64(r.get_ref(10)?)?,
+                    order_tick_units: decode_opt_u64(r.get_ref(11)?)?,
+                    open: decode_u64(r.get_ref(12)?)?,
+                    high: decode_u64(r.get_ref(13)?)?,
+                    low: decode_u64(r.get_ref(14)?)?,
+                    close: decode_u64(r.get_ref(15)?)?,
+                    open_ms: r.get::<_, i64>(16)? as u64,
+                    close_ms: r.get::<_, i64>(17)? as u64,
+                    buy: decode_u128(r.get_ref(18)?)?,
+                    sell: decode_u128(r.get_ref(19)?)?,
+                    quote: decode_u128(r.get_ref(20)?)?,
+                    count: decode_u64(r.get_ref(21)?)?,
+                    first_id: decode_u64(r.get_ref(22)?)?,
+                    last_id: decode_u64(r.get_ref(23)?)?,
+                    off_order_tick_count: r.get::<_, i64>(24)? as u64,
+                    metadata_epoch: r.get::<_, i64>(25)? as u32,
+                    quality: QualityStatus::from_code(r.get::<_, i64>(26)? as u8)
+                        .unwrap_or(QualityStatus::Unknown),
+                    verified_zero_activity: r.get::<_, i64>(27)? != 0,
+                    first_recv_ms: r.get::<_, Option<i64>>(28)?.map(|v| v as u64),
+                    last_recv_ms: r.get::<_, Option<i64>>(29)?.map(|v| v as u64),
+                    profile_available: prof_avail,
+                    levels,
+                })?;
+                emitted += 1;
+            }
+        }
+        Ok((emitted, truncated))
+    }
+
+    /// Lookup `(expected_parts, distinct_present_parts)` from `receipts` for `(shard, boot_id, start_ms)`
+    /// in a lane window so single-symbol queries accurately detect split-segment completeness.
+    pub fn part_completeness_map(
+        &self,
+        lane: &str,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Result<BTreeMap<(u8, String, u64), (u16, u16)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT shard, boot_id, start_ms, MAX(expected_parts), COUNT(DISTINCT part)
+             FROM receipts
+             WHERE lane=?1 AND end_ms>?2 AND start_ms<?3
+             GROUP BY shard, boot_id, start_ms",
+        )?;
+        let rows = stmt.query_map(params![lane, start_ms as i64, end_ms as i64], |r| {
+            let boot_b: Vec<u8> = r.get(1)?;
+            Ok((
+                (r.get::<_, i64>(0)? as u8, bytes_to_hex(&boot_b), r.get::<_, i64>(2)? as u64),
+                (r.get::<_, i64>(3)? as u16, r.get::<_, i64>(4)? as u16),
+            ))
+        })?;
+        let mut out = BTreeMap::new();
+        for item in rows {
+            let (k, (exp, present)) = item?;
+            out.insert(k, (exp.max(1), present));
+        }
+        Ok(out)
+    }
+
     /// Proactive retention & disk-ceiling recovery (ALWAYS runs before refusing writes!).
     /// Includes clock-jump guard so a bogus wall-clock jump never wipes valid data.
     pub fn run_retention(&mut self, cfg: &PluginConfig, now_ms: u64) -> Result<u64> {
@@ -965,7 +1165,7 @@ impl PluginDb {
             if rows.is_empty() {
                 continue;
             }
-            let digest = self.compute_day_lineage_digest(chosen_lane, shard, &boot_bytes, day_ms, day_end)?;
+            let digest = compute_symbol_rows_digest(chosen_lane, &rows);
             let existing: Option<(String, Vec<u8>)> = self
                 .conn
                 .query_row(
@@ -979,7 +1179,7 @@ impl PluginDb {
                 continue; // Unchanged lineage — skip O(1)!
             }
 
-            // Merge exact 4-tuple levels losslessly.
+            // Merge exact 4-tuple levels losslessly with checked arithmetic.
             let mut merged: BTreeMap<u64, (u128, u128, u64)> = BTreeMap::new();
             let (mut buy, mut sell, mut quote, mut count, mut obs_mins, mut off_tick) =
                 (0u128, 0u128, 0u128, 0u64, 0u32, 0u64);
@@ -1013,8 +1213,8 @@ impl PluginDb {
                 sell = sell.checked_add(r.sell).context("daily sell overflow")?;
                 quote = quote.checked_add(r.quote).context("daily quote overflow")?;
                 count = count.checked_add(r.count).context("daily count overflow")?;
-                obs_mins += r.observed_minutes;
-                off_tick += r.off_order_tick_count;
+                obs_mins = obs_mins.checked_add(r.observed_minutes).context("daily minutes overflow")?;
+                off_tick = off_tick.checked_add(r.off_order_tick_count).context("daily off_tick overflow")?;
                 avail &= r.profile_available;
                 if avail {
                     for &(p, b, s, n) in &r.levels {
@@ -1165,49 +1365,41 @@ impl PluginDb {
                 })
             },
         )?;
-        let mut out = Vec::new();
+        // Deduplicate immutable correction revisions: keep only highest revision per (start_ms, part).
+        let mut dedup: BTreeMap<(u64, u16), StoredRow> = BTreeMap::new();
         for item in rows {
-            out.push(item?);
+            let row = item?;
+            let key = (row.start_ms, row.part);
+            match dedup.get(&key) {
+                Some(prev) if prev.revision >= row.revision => {}
+                _ => {
+                    dedup.insert(key, row);
+                }
+            }
         }
-        Ok((lane, out))
-    }
-
-    fn compute_day_lineage_digest(
-        &self,
-        lane: &str,
-        shard: u8,
-        boot_bytes: &[u8],
-        start_ms: u64,
-        end_ms: u64,
-    ) -> Result<Vec<u8>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT start_ms, part, revision, sha256 FROM receipts
-             WHERE shard=?1 AND boot_id=?2 AND lane=?3 AND start_ms>=?4 AND start_ms<?5
-             ORDER BY start_ms, part, revision",
-        )?;
-        let mut hasher = Sha256::new();
-        hasher.update(lane.as_bytes());
-        let rows = stmt.query_map(
-            params![shard as i64, boot_bytes, lane, start_ms as i64, end_ms as i64],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                ))
-            },
-        )?;
-        for item in rows {
-            let (s, p, rev, sha) = item?;
-            hasher.update(s.to_be_bytes());
-            hasher.update((p as u16).to_be_bytes());
-            hasher.update((rev as u16).to_be_bytes());
-            hasher.update(&sha);
-        }
-        Ok(hasher.finalize().to_vec())
+        Ok((lane, dedup.into_values().collect()))
     }
 }
+
+fn compute_symbol_rows_digest(lane: &str, rows: &[StoredRow]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(lane.as_bytes());
+    for r in rows {
+        hasher.update(r.start_ms.to_be_bytes());
+        hasher.update(r.part.to_be_bytes());
+        hasher.update(r.revision.to_be_bytes());
+        hasher.update(r.buy.to_be_bytes());
+        hasher.update(r.sell.to_be_bytes());
+        hasher.update(r.quote.to_be_bytes());
+        hasher.update(r.count.to_be_bytes());
+        hasher.update([r.quality.to_code(), r.profile_available as u8]);
+    }
+    hasher.finalize().to_vec()
+}
+
+/// Placeholder kept only to avoid touching callers if needed.
+#[allow(dead_code)]
+fn _unused_lineage_marker() {}
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();

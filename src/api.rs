@@ -66,6 +66,7 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(root: PathBuf, token: String, focus: Focus, enabled: bool) -> Self {
         Self::new_v4(
             root,

@@ -22,13 +22,26 @@ pub struct ShardEndpoint {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RetentionPolicy {
+    #[serde(default = "default_flow_days")]
     pub flow_days: u64,
+    #[serde(default = "default_profile_days")]
     pub profile_days: u64,
+    #[serde(default = "default_benchmark_days")]
     pub benchmark_days: u64,
+    #[serde(default = "default_focus_days")]
     pub focus_days: u64,
+    #[serde(default = "default_daily_days")]
     pub daily_days: u64,
+    #[serde(default = "default_metadata_days")]
     pub metadata_days: u64,
 }
+
+fn default_flow_days() -> u64 { 7 }
+fn default_profile_days() -> u64 { 3 }
+fn default_benchmark_days() -> u64 { 3 }
+fn default_focus_days() -> u64 { 1 }
+fn default_daily_days() -> u64 { 14 }
+fn default_metadata_days() -> u64 { 30 }
 
 impl Default for RetentionPolicy {
     fn default() -> Self {
@@ -73,16 +86,26 @@ impl RetentionPolicy {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BandwidthPolicy {
+    #[serde(default = "default_soft_bw")]
     pub soft_bytes_24h: u64,
+    #[serde(default = "default_hard_bw")]
     pub hard_bytes_24h: u64,
+    #[serde(default = "default_core_res")]
     pub core_reserve_bytes: u64,
     /// When true and owner explicitly configures unmetered Wi-Fi, allow higher catch-up cap.
+    #[serde(default)]
     pub unmetered_catchup_enabled: bool,
+    #[serde(default = "default_unmetered_hard")]
     pub unmetered_hard_bytes_24h: u64,
     /// Allow HTTP loopback strictly for offline local fixture testing.
     #[serde(default)]
     pub allow_insecure_loopback: bool,
 }
+
+fn default_soft_bw() -> u64 { DEFAULT_SOFT_BUDGET_BYTES }
+fn default_hard_bw() -> u64 { DEFAULT_HARD_BUDGET_BYTES }
+fn default_core_res() -> u64 { DEFAULT_CORE_RESERVE_BYTES }
+fn default_unmetered_hard() -> u64 { 600_000_000 }
 
 impl Default for BandwidthPolicy {
     fn default() -> Self {

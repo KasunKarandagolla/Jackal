@@ -209,6 +209,7 @@ impl Write for HashingBoundedFile {
 pub struct Journal {
     pub root: PathBuf,
     lane: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     default_cadence_ms: u64,
     _lock: File,
     boot: String,
@@ -221,6 +222,7 @@ pub struct Journal {
 }
 
 impl Journal {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         root: PathBuf,
         boot: String,
@@ -240,7 +242,8 @@ impl Journal {
     pub fn new_with_lane(
         root: PathBuf,
         lane: String,
-        default_cadence_ms: u64,
+        #[cfg_attr(not(test), allow(dead_code))]
+    default_cadence_ms: u64,
         boot: String,
         cap: u64,
         free_floor: u64,
@@ -506,6 +509,7 @@ impl Journal {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn write_records<T: Serialize>(
         &mut self,
         minute: u64,
@@ -657,6 +661,7 @@ impl Journal {
         result
     }
 
+    #[allow(dead_code)]
     pub fn entry_by_id(&self, id: &str) -> Option<&CatalogEntry> {
         let parsed = parse_segment_id(id)?;
         self.index.get(&(parsed.start_ms, id.to_owned()))
