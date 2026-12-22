@@ -7,6 +7,8 @@ fn spec(name: &str) -> Spec {
         price_scale: 2,
         qty_scale: 3,
         tick_units: 1,
+        order_tick_units: None,
+        metadata_epoch: 0,
     }
 }
 fn event<'a>(a: u64, t: u64, p: &'a str, q: &'a str, sell: bool, symbol: &'a str) -> Trade<'a> {

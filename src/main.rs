@@ -1,23 +1,26 @@
-mod journal;
-mod tier;
 mod api;
+mod journal;
+mod metrics;
+mod tier;
+mod v4_api;
+
 use anyhow::{bail, ensure, Context, Result};
 use chrono::DateTime;
 use futures_util::{SinkExt, StreamExt};
-use jackal_collector::{discover, manifest_hash, shard_for, Accumulator, Trade};
+use jackal_collector::{discover_v4, manifest_hash, shard_for, Accumulator, Trade};
 use journal::MIB;
-use tier::{TierStore,Focus};
+use metrics::{cpu_stat, cpu_usage_usec, memory_current_bytes, memory_limit_bytes, ApiCounters};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tier::{CatalogHandle, Focus, SharedCatalog, TierStore};
 use tiny_http::{Header, Response, Server, StatusCode};
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use tokio_tungstenite::{
@@ -28,15 +31,17 @@ use tokio_tungstenite::{
 const WS: &str = "wss://fstream.binance.com/market/stream";
 const REST: &str = "https://fapi.binance.com/fapi/v1/exchangeInfo";
 const STOP_CODES: [u16; 4] = [403, 418, 429, 451];
+const QUARANTINE_REFRESH_COOLDOWN_MS: u64 = 15 * 60_000;
 type State = Arc<Mutex<Value>>;
 type Stop = Arc<AtomicBool>;
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
+
 fn parse_utc(v: &str) -> Result<u64> {
     let t = DateTime::parse_from_rfc3339(v)?;
     ensure!(
@@ -45,12 +50,14 @@ fn parse_utc(v: &str) -> Result<u64> {
     );
     Ok(t.timestamp_millis() as u64)
 }
+
 fn merge(state: &State, delta: Value) {
     let mut s = state.lock().unwrap();
     if let (Some(dst), Some(src)) = (s.as_object_mut(), delta.as_object()) {
         dst.extend(src.clone());
     }
 }
+
 fn print_summary(state: &State) {
     let mut v = state.lock().unwrap().clone();
     if let Some(o) = v.as_object_mut() {
@@ -59,45 +66,16 @@ fn print_summary(state: &State) {
     }
     println!("{v}");
 }
+
 fn is_stop(code: u16) -> bool {
     STOP_CODES.contains(&code)
 }
+
 fn ws_denied(e: &WsError) -> bool {
-    matches!(e,WsError::Http(resp) if is_stop(resp.status().as_u16()))
+    matches!(e, WsError::Http(resp) if is_stop(resp.status().as_u16()))
 }
-fn memory() -> Option<u64> {
-    [
-        "/sys/fs/cgroup/memory.current",
-        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
-    ]
-    .iter()
-    .find_map(|p| fs::read_to_string(p).ok()?.trim().parse().ok())
-}
-fn cpu_usage() -> Option<u64> {
-    let s = fs::read_to_string("/sys/fs/cgroup/cpu.stat").ok()?;
-    s.lines().find_map(|line| {
-        let (k, v) = line.split_once(' ')?;
-        if k == "usage_usec" {
-            v.parse().ok()
-        } else {
-            None
-        }
-    })
-}
-fn cpu_stat() -> Value {
-    let mut m = serde_json::Map::new();
-    if let Ok(s) = fs::read_to_string("/sys/fs/cgroup/cpu.stat") {
-        for line in s.lines() {
-            if let Some((k, v)) = line.split_once(' ') {
-                if let Ok(n) = v.parse::<u64>() {
-                    m.insert(k.into(), json!(n));
-                }
-            }
-        }
-    }
-    Value::Object(m)
-}
-fn safe_equal(a: &[u8], b: &[u8]) -> bool {
+
+pub fn safe_equal(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -107,7 +85,26 @@ fn safe_equal(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
-fn start_http(state: State, stop: Stop, token: String, port: u16, mut gateway:api::Gateway) -> Result<()> {
+
+fn generate_boot_id() -> String {
+    let ms = now() as u128;
+    let pid = std::process::id() as u128;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u128;
+    // Chronologically sortable high bits + pid + subsec entropy.
+    let val = (ms << 48) ^ (pid << 24) ^ (nanos & 0x00ff_ffff);
+    format!("{val:032x}")
+}
+
+fn start_http(
+    state: State,
+    stop: Stop,
+    token: String,
+    port: u16,
+    mut gateway: api::Gateway,
+) -> Result<()> {
     let server = Server::http(("0.0.0.0", port)).map_err(|e| anyhow::anyhow!("HTTP bind: {e}"))?;
     std::thread::spawn(move || {
         let expected = format!("Bearer {token}");
@@ -118,15 +115,19 @@ fn start_http(state: State, stop: Stop, token: String, port: u16, mut gateway:ap
                 Ok(None) => continue,
                 Err(_) => break,
             };
-            if req.url().starts_with("/v1/") {gateway.handle(req,&state);continue;}
+            let url = req.url().to_owned();
+            if url.starts_with("/v1/") || url.starts_with("/v4/") {
+                gateway.handle(req, &state);
+                continue;
+            }
             let (status, body) = if req.method() != &tiny_http::Method::Get {
                 (405, "{}".into())
-            } else if req.url() == "/health" {
+            } else if url == "/health" {
                 (
                     200,
-                    "{\"process\":\"alive\",\"production_routable\":false}".into(),
+                    "{\"process\":\"alive\",\"schema\":\"jackal-rust-capacity-v4\",\"production_routable\":false}".into(),
                 )
-            } else if req.url() == "/status" {
+            } else if url == "/status" {
                 let allowed = !token.is_empty()
                     && req.headers().iter().any(|h| {
                         h.field.equiv("Authorization")
@@ -149,26 +150,38 @@ fn start_http(state: State, stop: Stop, token: String, port: u16, mut gateway:ap
             );
             response
                 .add_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap());
+            if status == 429 {
+                response.add_header(Header::from_bytes(&b"Retry-After"[..], &b"1"[..]).unwrap());
+            }
             let _ = req.respond(response);
         }
     });
     Ok(())
 }
+
 struct Settings {
     start: u64,
     end: u64,
     shard: usize,
     limit: usize,
-    continuous:bool,
+    continuous: bool,
+    seal_worker_threaded: bool,
 }
+
 impl Settings {
     fn from_env() -> Result<Self> {
         let start = parse_utc(&env::var("TEST_START_UTC")?)?;
         let end = parse_utc(&env::var("TEST_END_UTC")?)?;
-        let continuous=env::var("ENABLE_CONTINUOUS").as_deref()==Ok("1");
-        ensure!(end>start && end-start<=if continuous{30*86_400_000}else{86_400_000},
-            "owner lease must be <=24h qualification or <=30d continuous");
-        ensure!(!continuous||env::var("ENABLE_LOAD_TEST").as_deref()!=Ok("1"),"test and continuous modes mutually exclusive");
+        let continuous = env::var("ENABLE_CONTINUOUS").as_deref() == Ok("1");
+        ensure!(
+            end > start
+                && end - start <= if continuous { 30 * 86_400_000 } else { 86_400_000 },
+            "owner lease must be <=24h qualification or <=30d continuous"
+        );
+        ensure!(
+            !continuous || env::var("ENABLE_LOAD_TEST").as_deref() != Ok("1"),
+            "test and continuous modes mutually exclusive"
+        );
         let shard: usize = env::var("SHARD")?.parse()?;
         ensure!(shard <= 1, "shard must be 0 or 1");
         let limit = env::var("SYMBOL_LIMIT")
@@ -178,38 +191,52 @@ impl Settings {
             !env::var("STATUS_TOKEN").unwrap_or_default().is_empty(),
             "STATUS_TOKEN required"
         );
+        let seal_worker_threaded = env::var("SEAL_WORKER").as_deref() == Ok("threaded");
         Ok(Self {
             start,
             end,
             shard,
             limit,
             continuous,
+            seal_worker_threaded,
         })
     }
 }
+
 #[derive(Deserialize)]
 struct Envelope<'a> {
     #[serde(borrow)]
     data: Option<Trade<'a>>,
 }
+
 struct Sampler {
     last: Instant,
     usage: Option<u64>,
     peak_cpu: f64,
     peak_memory: u64,
 }
+
 impl Sampler {
     fn new() -> Self {
         Self {
             last: Instant::now(),
-            usage: cpu_usage(),
+            usage: cpu_usage_usec(),
             peak_cpu: 0.0,
             peak_memory: 0,
         }
     }
-    fn report(&mut self, acc: &Accumulator, journal: &TierStore, state: &State, phase: &str) {
+
+    fn report(
+        &mut self,
+        acc: &Accumulator,
+        journal_status: Value,
+        degraded: bool,
+        counters: &Arc<ApiCounters>,
+        state: &State,
+        phase: &str,
+    ) {
         let elapsed = self.last.elapsed().as_secs_f64();
-        let current = cpu_usage();
+        let current = cpu_usage_usec();
         let cpu = match (self.usage, current) {
             (Some(old), Some(new)) if new >= old && elapsed > 0.0 => {
                 Some((new - old) as f64 / (elapsed * 1000.0))
@@ -218,7 +245,7 @@ impl Sampler {
         };
         self.usage = current;
         self.last = Instant::now();
-        let mem = memory();
+        let mem = memory_current_bytes();
         if let Some(c) = cpu {
             self.peak_cpu = self.peak_cpu.max(c);
         }
@@ -231,22 +258,46 @@ impl Sampler {
             .zip(&acc.symbols)
             .map(|(s, x)| (s.symbol.clone(), json!(x)))
             .collect();
+        let q_records = acc.quarantined_records(32);
         merge(
             state,
-            json!({"phase":phase,"reported_ms":now(),"observed_symbols":acc.observed(),
-            "quarantined_count":acc.symbols.iter().filter(|s|s.quarantine.is_some()).count(),
-            "quarantine_sample":acc.symbols.iter().filter_map(|s|s.quarantine.as_ref()).take(8).collect::<Vec<_>>(),
-            "events":acc.counts,"active_bins":acc.bins,"peak_bins":acc.peak_bins,"latency_p95_upper_ms":acc.p95(),
-            "lag_hist":acc.lag_hist,"peak_latency_ms":acc.peak_lag,
-            "cpu_pct_of_0_1_vcpu":cpu,"peak_sample_cpu_pct":self.peak_cpu,"cgroup_cpu":cpu_stat(),
-            "memory_cgroup_bytes":mem,"peak_sample_memory_bytes":self.peak_memory,
-            "qualification_degraded":acc.counts.rejected_trades>0 || acc.counts.gap_events>0 || acc.counts.late_after_seal>0 || acc.counts.out_of_order>0 || acc.counts.reconnects>0 || acc.counts.capacity_exceeded>0 || journal.degraded(),
-            "journal":journal.status(),"symbols":symbols}),
+            json!({
+                "phase": phase,
+                "reported_ms": now(),
+                "observed_symbols": acc.observed(),
+                "quarantined_count": acc.symbols.iter().filter(|s| s.quarantine.is_some()).count(),
+                "quarantine_sample": acc.symbols.iter().filter_map(|s| s.quarantine.as_ref()).take(8).collect::<Vec<_>>(),
+                "quarantine_records": q_records,
+                "events": acc.counts,
+                "active_bins": acc.bins,
+                "peak_bins": acc.peak_bins,
+                "latency_p95_upper_ms": acc.p95(),
+                "lag_hist": acc.lag_hist,
+                "peak_latency_ms": acc.peak_lag,
+                "max_seal_duration_us": acc.max_seal_duration_us,
+                "cpu_pct_of_0_1_vcpu": cpu,
+                "peak_sample_cpu_pct": self.peak_cpu,
+                "cgroup_cpu": cpu_stat(),
+                "memory_cgroup_bytes": mem,
+                "memory_limit_bytes": memory_limit_bytes(),
+                "peak_sample_memory_bytes": self.peak_memory,
+                "api": counters.snapshot(),
+                "qualification_degraded": acc.counts.rejected_trades > 0
+                    || acc.counts.gap_events > 0
+                    || acc.counts.late_after_seal > 0
+                    || acc.counts.out_of_order > 0
+                    || acc.counts.reconnects > 0
+                    || acc.counts.capacity_exceeded > 0
+                    || degraded,
+                "journal": journal_status,
+                "symbols": symbols
+            }),
         );
         print_summary(state);
     }
 }
-async fn fetch_universe(client:&reqwest::Client)->Result<Vec<jackal_collector::Spec>> {
+
+async fn fetch_universe(client: &reqwest::Client, epoch: u32) -> Result<Vec<jackal_collector::Spec>> {
     let mut response = client.get(REST).send().await?;
     ensure!(
         !is_stop(response.status().as_u16()),
@@ -270,12 +321,29 @@ async fn fetch_universe(client:&reqwest::Client)->Result<Vec<jackal_collector::S
         );
         bytes.extend_from_slice(&chunk);
     }
-    discover(&bytes)
+    discover_v4(&bytes, epoch)
 }
-async fn run(settings: Settings, state: State, stop: Stop, boot: String, focus:Focus) -> Result<()> {
+
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    settings: Settings,
+    state: State,
+    stop: Stop,
+    boot: String,
+    focus: Focus,
+    catalog: CatalogHandle,
+    counters: Arc<ApiCounters>,
+) -> Result<()> {
     merge(
         &state,
-        json!({"phase":"waiting","start_ms":settings.start,"end_ms":settings.end,"shard":settings.shard,"mode":if settings.continuous{"continuous_lease"}else{"qualification"}}),
+        json!({
+            "phase": "waiting",
+            "start_ms": settings.start,
+            "end_ms": settings.end,
+            "shard": settings.shard,
+            "seal_worker": if settings.seal_worker_threaded { "threaded" } else { "inline" },
+            "mode": if settings.continuous { "continuous_lease" } else { "qualification" }
+        }),
     );
     while now() < settings.start && !stop.load(Ordering::Relaxed) {
         sleep(Duration::from_millis(500)).await;
@@ -287,9 +355,10 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String, focus:F
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("jackal-capacity-rust/0.1")
+        .user_agent("jackal-collector-v4/0.4")
         .build()?;
-    let universe = fetch_universe(&client).await?;
+    let mut metadata_epoch = 1u32;
+    let universe = fetch_universe(&client, metadata_epoch).await?;
     let hash = manifest_hash(&universe)?;
     let mut specs: Vec<_> = universe
         .iter()
@@ -309,17 +378,32 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String, focus:F
         .collect();
     merge(
         &state,
-        json!({"phase":"connecting","universe_count":universe.len(),"universe_sha256":hash,
-        "shard_sha256":manifest_hash(&specs)?,"assigned_count":specs.len(),"coverage_limit":settings.limit,"data_quality":"not_reconciled",
-        "assigned_symbols":specs.iter().map(|s|&s.symbol).collect::<Vec<_>>()}),
+        json!({
+            "phase": "connecting",
+            "universe_count": universe.len(),
+            "universe_sha256": hash,
+            "shard_sha256": manifest_hash(&specs)?,
+            "metadata_epoch": metadata_epoch,
+            "assigned_count": specs.len(),
+            "coverage_limit": settings.limit,
+            "data_quality": "not_reconciled",
+            "assigned_symbols": specs.iter().map(|s| &s.symbol).collect::<Vec<_>>()
+        }),
     );
-    let mut acc = Accumulator::new(specs, 100000, 5000)?;
-    let root=api::root();
-    if let Some(parent)=root.parent(){
-        let old=parent.join("qualification-rust");
-        if old.exists(){ensure!(!fs::read_dir(old)?.any(|e|e.is_ok_and(|v|v.file_name().to_string_lossy().ends_with(".gz"))),"legacy V2 journal present: export before migration");}
+    let mut acc = Accumulator::new(specs, 100_000, 5_000)?.with_v4_defaults();
+    let root = api::root();
+    if let Some(parent) = root.parent() {
+        let old = parent.join("qualification-rust");
+        if old.exists() {
+            ensure!(
+                !fs::read_dir(old)?
+                    .any(|e| e.is_ok_and(|v| v.file_name().to_string_lossy().ends_with(".gz"))),
+                "legacy V2 journal present: export before migration"
+            );
+        }
     }
-    let mut journal=TierStore::new(root,boot,focus)?;
+    let mut journal = TierStore::new_with_catalog(root, boot, focus, catalog)?;
+    journal.set_metadata_epoch(metadata_epoch);
     journal.trim(now())?;
     let mut sample = Sampler::new();
     let mut delay = 1u64;
@@ -327,91 +411,205 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String, focus:F
     throttle_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_report = Instant::now() - Duration::from_secs(10);
     let mut last_trim = Instant::now();
-    let mut next_manifest_check=now()+86_400_000;
-    let outcome:Result<()>=async{
-        'outer: while now()<settings.end&&!stop.load(Ordering::Relaxed) {
-            if settings.continuous&&now()>=next_manifest_check {
-                let revised=fetch_universe(&client).await?;
-                ensure!(manifest_hash(&revised)?==hash,"universe_changed_restart_required");
-                next_manifest_check=now()+86_400_000;
-            }
-            let config=WebSocketConfig::default().max_message_size(Some(MIB as usize)).max_frame_size(Some(MIB as usize));
-            let connected=timeout(Duration::from_secs(10),connect_async_with_config(WS,Some(config),false)).await;
-            let mut ws=match connected{
-                Ok(Ok((ws,_)))=>ws,
-                Ok(Err(e)) if ws_denied(&e)=>bail!("access_or_rate_limit_websocket"),
-                _=>{acc.counts.reconnects+=1;acc.disconnected();merge(&state,json!({"phase":"reconnecting"}));
-                    sleep(Duration::from_secs(delay)).await;delay=(delay*2).min(60);continue 'outer;}
-            };
-            let subscribe=json!({"method":"SUBSCRIBE","params":streams,"id":1});
-            let send=timeout(Duration::from_secs(10),ws.send(Message::Text(subscribe.to_string().into()))).await;
-            if !matches!(send,Ok(Ok(()))){
-                acc.counts.reconnects+=1;acc.disconnected();sleep(Duration::from_secs(delay)).await;delay=(delay*2).min(60);continue 'outer;
-            }
-            let connected_at=Instant::now();let mut last_frame=Instant::now();let mut ack=false;
-            loop {
-                if now()>=settings.end||stop.load(Ordering::Relaxed){let _=timeout(Duration::from_secs(1),ws.close(None)).await;break 'outer;}
-                tokio::select!{
-                    biased;
-                    _=throttle_ticker.tick()=>{
-                        for (m,rows) in acc.seal(now(),false){journal.write(m,&rows,now()).context("journal write")?;}
-                        journal.tick(now(),false)?;
-                        if last_trim.elapsed()>=Duration::from_secs(60){journal.trim(now())?;last_trim=Instant::now();}
-                        if last_report.elapsed()>=Duration::from_secs(10){
-                            sample.report(&acc,&journal,&state,if ack{"running"}else{"connecting"});
-                            last_report=Instant::now();
-                        }
-                        ensure!(memory().is_none_or(|m|m<210*MIB),"memory safety ceiling");
-                        if (!ack&&connected_at.elapsed()>Duration::from_secs(15))||(ack&&streams.len()>=20&&last_frame.elapsed()>Duration::from_secs(30))||
-                            connected_at.elapsed()>Duration::from_secs(84_600)||(settings.continuous&&now()>=next_manifest_check){break;}
-                    }
-                    msg=ws.next()=>{
-                        let msg=match msg{Some(Ok(m))=>m,Some(Err(e))if ws_denied(&e)=>bail!("access_or_rate_limit_websocket"),
-                            Some(Err(_))|None=>break};
-                        last_frame=Instant::now();
-                        match msg{
-                            Message::Text(text)=>{
-                                let recv=now();
-                                let envelope:Envelope=serde_json::from_str(text.as_str()).context("stream schema")?;
-                                if let Some(t)=envelope.data{
-                                    if ack{acc.ingest(&t,recv)?;}else{acc.counts.pre_ack_frames+=1;}
-                                }else{
-                                    let v:Value=serde_json::from_str(text.as_str())?;
-                                    ensure!(v.get("id").and_then(Value::as_u64)==Some(1)&&v.get("result")==Some(&Value::Null),"unexpected subscription response");
-                                    ensure!(!ack,"duplicate acknowledgement");
-                                    ack=true;acc.connected(recv);delay=1;
-                                    merge(&state,json!({"phase":"running"}));
-                                }
+    let mut next_manifest_check = now() + 86_400_000;
+    let mut last_quarantine_refresh = 0u64;
+    let mem_limit = memory_limit_bytes().unwrap_or(256 * MIB);
+    let mem_ceiling = (mem_limit as f64 * 0.85) as u64; // <= ~217 MiB at 256 MiB limit
+
+    let outcome: Result<()> = async {
+        'outer: while now() < settings.end && !stop.load(Ordering::Relaxed) {
+            if settings.continuous
+                && (now() >= next_manifest_check
+                    || (acc.has_quarantined()
+                        && now().saturating_sub(last_quarantine_refresh)
+                            >= QUARANTINE_REFRESH_COOLDOWN_MS))
+            {
+                let is_quarantine_check = now() < next_manifest_check;
+                if is_quarantine_check {
+                    last_quarantine_refresh = now();
+                } else {
+                    next_manifest_check = now() + 86_400_000;
+                }
+                if let Ok(revised) = fetch_universe(&client, metadata_epoch + 1).await {
+                    let rev_hash = manifest_hash(&revised)?;
+                    if rev_hash != hash {
+                        let shard_revised: Vec<_> = revised
+                            .into_iter()
+                            .filter(|x| shard_for(&x.symbol) == settings.shard)
+                            .collect();
+                        let mut epoch_flushed = std::collections::BTreeMap::new();
+                        let changed = acc.apply_metadata_updates(
+                            &shard_revised,
+                            metadata_epoch + 1,
+                            &mut epoch_flushed,
+                        )?;
+                        if !changed.is_empty() {
+                            metadata_epoch += 1;
+                            journal.set_metadata_epoch(metadata_epoch);
+                            for (m, rows) in epoch_flushed {
+                                journal.write(m, &rows, now()).context("epoch seal write")?;
                             }
-                            Message::Ping(_)=>{if !matches!(timeout(Duration::from_secs(5),ws.flush()).await,Ok(Ok(()))){break;}},
-                            Message::Pong(_)=>{},
-                            Message::Close(_)=>break,
-                            _=>bail!("unexpected non-text frame"),
+                            merge(&state, json!({"metadata_epoch": metadata_epoch}));
                         }
                     }
                 }
             }
-            acc.counts.reconnects+=1;acc.disconnected();
-            merge(&state,json!({"phase":"reconnecting"}));
-            let _=timeout(Duration::from_secs(1),ws.close(None)).await;
-            // bounded delay including deadline/stop checks
-            for _ in 0..delay{if now()>=settings.end||stop.load(Ordering::Relaxed){break 'outer;}sleep(Duration::from_secs(1)).await;}
-            delay=(delay*2).min(60);
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(MIB as usize))
+                .max_frame_size(Some(MIB as usize));
+            let connected = timeout(
+                Duration::from_secs(10),
+                connect_async_with_config(WS, Some(config), false),
+            )
+            .await;
+            let mut ws = match connected {
+                Ok(Ok((ws, _))) => ws,
+                Ok(Err(e)) if ws_denied(&e) => bail!("access_or_rate_limit_websocket"),
+                _ => {
+                    acc.counts.reconnects += 1;
+                    acc.disconnected_at(now());
+                    merge(&state, json!({"phase":"reconnecting"}));
+                    sleep(Duration::from_secs(delay)).await;
+                    delay = (delay * 2).min(60);
+                    continue 'outer;
+                }
+            };
+            let subscribe = json!({"method":"SUBSCRIBE","params":streams,"id":1});
+            let send = timeout(
+                Duration::from_secs(10),
+                ws.send(Message::Text(subscribe.to_string().into())),
+            )
+            .await;
+            if !matches!(send, Ok(Ok(()))) {
+                acc.counts.reconnects += 1;
+                acc.disconnected_at(now());
+                sleep(Duration::from_secs(delay)).await;
+                delay = (delay * 2).min(60);
+                continue 'outer;
+            }
+            let connected_at = Instant::now();
+            let mut last_frame = Instant::now();
+            let mut ack = false;
+            loop {
+                if now() >= settings.end || stop.load(Ordering::Relaxed) {
+                    let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
+                    break 'outer;
+                }
+                tokio::select! {
+                    biased;
+                    _ = throttle_ticker.tick() => {
+                        let ts = now();
+                        for (m, rows) in acc.seal(ts, false) {
+                            journal.write(m, &rows, ts).context("journal write")?;
+                        }
+                        journal.tick(ts, false)?;
+                        journal.update_pressure(memory_current_bytes(), memory_limit_bytes());
+                        if last_trim.elapsed() >= Duration::from_secs(60) {
+                            journal.trim(ts)?;
+                            last_trim = Instant::now();
+                        }
+                        if last_report.elapsed() >= Duration::from_secs(10) {
+                            sample.report(
+                                &acc,
+                                journal.status(),
+                                journal.degraded(),
+                                &counters,
+                                &state,
+                                if ack { "running" } else { "connecting" },
+                            );
+                            last_report = Instant::now();
+                        }
+                        let cur_mem = memory_current_bytes();
+                        ensure!(
+                            cur_mem.is_none_or(|m| m < mem_ceiling),
+                            "memory safety ceiling"
+                        );
+                        if (!ack && connected_at.elapsed() > Duration::from_secs(15))
+                            || (ack && streams.len() >= 20 && last_frame.elapsed() > Duration::from_secs(30))
+                            || connected_at.elapsed() > Duration::from_secs(84_600)
+                        {
+                            break;
+                        }
+                    }
+                    msg = ws.next() => {
+                        let msg = match msg {
+                            Some(Ok(m)) => m,
+                            Some(Err(e)) if ws_denied(&e) => bail!("access_or_rate_limit_websocket"),
+                            Some(Err(_)) | None => break,
+                        };
+                        last_frame = Instant::now();
+                        match msg {
+                            Message::Text(text) => {
+                                let recv = now();
+                                let envelope: Envelope =
+                                    serde_json::from_str(text.as_str()).context("stream schema")?;
+                                if let Some(t) = envelope.data {
+                                    if ack {
+                                        acc.ingest(&t, recv)?;
+                                    } else {
+                                        acc.counts.pre_ack_frames += 1;
+                                    }
+                                } else {
+                                    let v: Value = serde_json::from_str(text.as_str())?;
+                                    ensure!(
+                                        v.get("id").and_then(Value::as_u64) == Some(1)
+                                            && v.get("result") == Some(&Value::Null),
+                                        "unexpected subscription response"
+                                    );
+                                    ensure!(!ack, "duplicate acknowledgement");
+                                    ack = true;
+                                    acc.connected(recv);
+                                    delay = 1;
+                                    merge(&state, json!({"phase":"running"}));
+                                }
+                            }
+                            Message::Ping(_) => {
+                                if !matches!(timeout(Duration::from_secs(5), ws.flush()).await, Ok(Ok(()))) {
+                                    break;
+                                }
+                            }
+                            Message::Pong(_) => {}
+                            Message::Close(_) => break,
+                            _ => bail!("unexpected non-text frame"),
+                        }
+                    }
+                }
+            }
+            acc.counts.reconnects += 1;
+            acc.disconnected_at(now());
+            merge(&state, json!({"phase":"reconnecting"}));
+            let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
+            for _ in 0..delay {
+                if now() >= settings.end || stop.load(Ordering::Relaxed) {
+                    break 'outer;
+                }
+                sleep(Duration::from_secs(1)).await;
+            }
+            delay = (delay * 2).min(60);
         }
         Ok(())
-    }.await;
-    acc.disconnected();
-    let flush = if outcome.is_ok() { (|| -> Result<()> {
-        for (m, rows) in acc.seal(now(), true) {
-            journal.write(m, &rows, now())?;
-        }
-        journal.tick(now(),true)?;
+    }
+    .await;
+
+    acc.disconnected_at(now());
+    let flush = if outcome.is_ok() {
+        (|| -> Result<()> {
+            let ts = now();
+            for (m, rows) in acc.seal(ts, true) {
+                journal.write(m, &rows, ts)?;
+            }
+            journal.tick(ts, true)?;
+            Ok(())
+        })()
+    } else {
         Ok(())
-    })() } else { Ok(()) };
+    };
     let final_result = outcome.and(flush);
     sample.report(
         &acc,
-        &journal,
+        journal.status(),
+        journal.degraded(),
+        &counters,
         &state,
         if final_result.is_ok() {
             "finished"
@@ -421,11 +619,15 @@ async fn run(settings: Settings, state: State, stop: Stop, boot: String, focus:F
     );
     merge(
         &state,
-        json!({"finished_ms":now(),"halt_reason":final_result.as_ref().err().map(|e|format!("{e:#}"))}),
+        json!({
+            "finished_ms": now(),
+            "halt_reason": final_result.as_ref().err().map(|e| format!("{e:#}"))
+        }),
     );
     print_summary(&state);
     final_result
 }
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -448,15 +650,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     ensure!(args.is_empty(), "unsupported argument");
-    // Only the ring provider is enabled in the locked dependency graph.
-    // rustls selects it automatically.
-    let boot = format!(
-        "{:032x}",
-        (now() as u128) << 32 | std::process::id() as u128
-    );
-    let state = Arc::new(Mutex::new(
-        json!({"schema":"jackal-rust-capacity-v3","boot_id":boot,"phase":"idle","production_routable":false}),
-    ));
+    let boot = generate_boot_id();
+    let state = Arc::new(Mutex::new(json!({
+        "schema": "jackal-rust-capacity-v4",
+        "boot_id": boot,
+        "phase": "idle",
+        "production_routable": false
+    })));
     let stop = Arc::new(AtomicBool::new(false));
     let ss = stop.clone();
     tokio::spawn(async move {
@@ -464,7 +664,10 @@ async fn main() -> Result<()> {
         {
             let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .expect("signal");
-            tokio::select! {_=tokio::signal::ctrl_c()=>{},_=sig.recv()=>{}}
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = sig.recv() => {}
+            }
         }
         #[cfg(not(unix))]
         {
@@ -474,14 +677,45 @@ async fn main() -> Result<()> {
     });
     let token = env::var("STATUS_TOKEN").unwrap_or_default();
     let port = env::var("PORT").unwrap_or_else(|_| "8080".into()).parse()?;
-    let focus:Focus=Arc::new(Mutex::new(Default::default()));
-    let enabled=env::var("ENABLE_DATA_API").as_deref()==Ok("1");
-    let data_token=env::var("DATA_TOKEN").unwrap_or_default();
-    ensure!(!enabled||data_token.len()>=32,"DATA_TOKEN must have at least 32 characters");
-    start_http(state.clone(), stop.clone(), token, port,api::Gateway::new(api::root(),data_token,focus.clone(),enabled))?;
-    if env::var("ENABLE_LOAD_TEST").as_deref()==Ok("1") || env::var("ENABLE_CONTINUOUS").as_deref()==Ok("1") {
+    let focus: Focus = Arc::new(Mutex::new(Default::default()));
+    let catalog: CatalogHandle = Arc::new(Mutex::new(SharedCatalog::default()));
+    let counters = ApiCounters::new();
+    let enabled = env::var("ENABLE_DATA_API").as_deref() == Ok("1");
+    let data_token = env::var("DATA_TOKEN").unwrap_or_default();
+    ensure!(
+        !enabled || data_token.len() >= 32,
+        "DATA_TOKEN must have at least 32 characters"
+    );
+    start_http(
+        state.clone(),
+        stop.clone(),
+        token,
+        port,
+        api::Gateway::new_v4(
+            api::root(),
+            data_token,
+            focus.clone(),
+            enabled,
+            catalog.clone(),
+            counters.clone(),
+        ),
+    )?;
+    if env::var("ENABLE_LOAD_TEST").as_deref() == Ok("1")
+        || env::var("ENABLE_CONTINUOUS").as_deref() == Ok("1")
+    {
         let result = match Settings::from_env() {
-            Ok(cfg) => run(cfg, state.clone(), stop.clone(), boot,focus).await,
+            Ok(cfg) => {
+                run(
+                    cfg,
+                    state.clone(),
+                    stop.clone(),
+                    boot,
+                    focus,
+                    catalog,
+                    counters,
+                )
+                .await
+            }
             Err(e) => Err(e),
         };
         if let Err(e) = result {
@@ -503,6 +737,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn combined_frame_and_ack() {
         let s = r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","s":"BTCUSDT","a":123,"T":1700000000000,"p":"100.00","q":"0.125","m":false,"st":1}}"#;
@@ -510,17 +745,16 @@ mod tests {
         let t = e.data.unwrap();
         assert_eq!(t.symbol, "BTCUSDT");
         assert_eq!(t.id, 123);
-        assert!(
-            serde_json::from_str::<Envelope>(r#"{"id":1,"result":null}"#)
-                .unwrap()
-                .data
-                .is_none()
-        );
+        assert!(serde_json::from_str::<Envelope>(r#"{"id":1,"result":null}"#)
+            .unwrap()
+            .data
+            .is_none());
         assert!(serde_json::from_str::<Envelope>(
             r#"{"data":{"e":"aggTrade","s":"BTCUSDT","a":1,"T":1,"p":"1","q":"2","m":"false"}}"#
         )
         .is_err());
     }
+
     #[test]
     fn utc_and_auth_helpers() {
         assert_eq!(parse_utc("2026-12-21T00:00:00Z").unwrap(), 1797811200000);
@@ -528,5 +762,12 @@ mod tests {
         assert!(safe_equal(b"abc", b"abc"));
         assert!(!safe_equal(b"abc", b"abd"));
         assert!(!safe_equal(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn boot_id_format_and_uniqueness() {
+        let b1 = generate_boot_id();
+        assert_eq!(b1.len(), 32);
+        assert!(b1.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

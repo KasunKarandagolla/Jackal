@@ -1,0 +1,18 @@
+# Reproducible Windows PE cross-build image for Local Rust Plugin V1 (`collector-plugin.exe`).
+# Builds a standalone statically linked Windows x86_64 binary without requiring MSVC Build Tools
+# or modifying the Windows host OS.
+FROM rust:1.92.0-bookworm AS win-builder
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 libc6-dev && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-pc-windows-gnu
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY src ./src
+COPY tests ./tests
+COPY fixtures ./fixtures
+ENV CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+ENV CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
+ENV CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++
+ENV AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
+ENV RUSTFLAGS="-C target-feature=+crt-static"
+RUN cargo build --release --target x86_64-pc-windows-gnu -p collector-plugin -p collector-harness

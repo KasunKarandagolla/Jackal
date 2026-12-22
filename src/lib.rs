@@ -1,5 +1,10 @@
-//! Exact USD-M aggregate trade aggregation. No order or account APIs.
+//! Exact USD-M aggregate trade aggregation (V4). No order or account APIs.
+//! Preserves 100% V3 compatibility for `discover()`, `trade()`, `seal()` and `tests/parity.rs`,
+//! while adding lossless `pricePrecision` execution scale, `order_tick_units` tracking,
+//! metadata epochs, quarantine recovery metadata, and optional verified-zero-trade markers.
+
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use collector_proto::{is_valid_symbol, QualityStatus};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,6 +15,7 @@ use std::{
 pub const MINUTE: u64 = 60_000;
 const GRACE: u64 = 5_000;
 pub const LAG_BOUNDS: [u64; 8] = [100, 250, 500, 1000, 2000, 5000, 10000, 30000];
+pub const DEFAULT_FUTURE_TS_TOLERANCE_MS: u64 = 15_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Spec {
@@ -17,6 +23,20 @@ pub struct Spec {
     pub price_scale: u32,
     pub qty_scale: u32,
     pub tick_units: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_tick_units: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub metadata_epoch: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 pub fn wide_units(value: &str, scale: u32) -> Result<u128> {
@@ -76,6 +96,8 @@ struct Contract {
     contract_type: String,
     quote_asset: String,
     margin_asset: String,
+    #[serde(default)]
+    price_precision: Option<u32>,
     quantity_precision: u32,
     filters: Vec<Filter>,
 }
@@ -87,7 +109,20 @@ struct Filter {
     step_size: Option<String>,
 }
 
+/// V3-compatible discovery used by existing `tests/parity.rs`.
 pub fn discover(body: &[u8]) -> Result<Vec<Spec>> {
+    discover_inner(body, false, 0)
+}
+
+/// V4 discovery: stores lossless execution prices at `max(scale(tickSize), pricePrecision)`
+/// (`tick_units = 1`), keeping `order_tick_units = units(tickSize, price_scale)` separately
+/// so off-order-tick execution prints (e.g. AGTUSDT/BRUSDT/QUSDT/币安人生USDT) are retained
+/// verbatim without silent rounding or false quarantine.
+pub fn discover_v4(body: &[u8], metadata_epoch: u32) -> Result<Vec<Spec>> {
+    discover_inner(body, true, metadata_epoch)
+}
+
+fn discover_inner(body: &[u8], v4_exec_precision: bool, metadata_epoch: u32) -> Result<Vec<Spec>> {
     let info: ExchangeInfo = serde_json::from_slice(body)?;
     let mut map = BTreeMap::new();
     for s in info.symbols {
@@ -98,14 +133,7 @@ pub fn discover(body: &[u8]) -> Result<Vec<Spec>> {
         {
             continue;
         }
-        ensure!(
-            !s.symbol.is_empty()
-                && s.symbol.chars().count() <= 64
-                && s.symbol
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-'),
-            "unsupported contract symbol"
-        );
+        ensure!(is_valid_symbol(&s.symbol), "unsupported contract symbol");
         let tick = s
             .filters
             .iter()
@@ -118,16 +146,32 @@ pub fn discover(body: &[u8]) -> Result<Vec<Spec>> {
             .find(|f| f.filter_type == "LOT_SIZE")
             .and_then(|f| f.step_size.as_deref())
             .context("lot filter")?;
-        let ps = scale(tick)?;
+        let tick_scale = scale(tick)?;
         let declared = scale(step)?.max(s.quantity_precision);
         ensure!(declared <= 16, "quantity scale");
-        // Executed quantities need not share the order-entry lot scale.
         let qs = 16;
-        let spec = Spec {
-            symbol: s.symbol.clone(),
-            price_scale: ps,
-            qty_scale: qs,
-            tick_units: units(tick, ps)?,
+        let spec = if v4_exec_precision {
+            let ps = tick_scale.max(s.price_precision.unwrap_or(tick_scale));
+            ensure!(ps <= 12, "price scale exceeds V4 bound");
+            let order_tick = units(tick, ps)?;
+            ensure!(order_tick > 0, "order_tick_units must be positive");
+            Spec {
+                symbol: s.symbol.clone(),
+                price_scale: ps,
+                qty_scale: qs,
+                tick_units: 1,
+                order_tick_units: Some(order_tick),
+                metadata_epoch,
+            }
+        } else {
+            Spec {
+                symbol: s.symbol.clone(),
+                price_scale: tick_scale,
+                qty_scale: qs,
+                tick_units: units(tick, tick_scale)?,
+                order_tick_units: None,
+                metadata_epoch: 0,
+            }
         };
         ensure!(map.insert(s.symbol, spec).is_none(), "duplicate symbol");
     }
@@ -139,8 +183,8 @@ pub fn discover(body: &[u8]) -> Result<Vec<Spec>> {
 pub fn shard_for(symbol: &str) -> usize {
     (Sha256::digest(symbol.as_bytes())[7] & 1) as usize
 }
+
 pub fn manifest_hash(s: &[Spec]) -> Result<String> {
-    // Compatible with Python compact sorted manifest for ASCII symbols only is NOT assumed.
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(s)?)))
 }
 
@@ -192,7 +236,20 @@ pub struct Row {
     pub last_id: u64,
     pub quality: String,
     pub levels: Vec<(u64, u128, u128, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_tick_units: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub off_order_tick_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub metadata_epoch: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_recv_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recv_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verified_zero_activity: bool,
 }
+
 struct Bucket {
     open: u64,
     high: u64,
@@ -200,12 +257,16 @@ struct Bucket {
     close: u64,
     open_ms: u64,
     close_ms: u64,
+    first_recv_ms: u64,
+    last_recv_ms: u64,
     buy: u128,
     sell: u128,
     quote: u128,
     count: u64,
+    off_order_tick_count: u64,
     first_id: u64,
     last_id: u64,
+    metadata_epoch: u32,
     partial: bool,
     levels: BTreeMap<u64, Level>,
 }
@@ -224,15 +285,38 @@ pub struct Counters {
     pub capacity_exceeded: u64,
     pub rejected_trades: u64,
     pub quarantined_frames: u64,
+    pub off_order_tick_trades: u64,
+    pub future_ts_anomalies: u64,
+    pub metadata_epoch_changes: u64,
+    pub quarantine_recoveries: u64,
     pub sealed_partial: u64,
     pub sealed_observed_contiguous: u64,
+    pub sealed_verified_zero: u64,
 }
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct QuarantineRecord {
+    pub symbol: String,
+    pub reason_code: String,
+    pub first_fault_id: u64,
+    pub last_seen_id: u64,
+    pub first_fault_ms: u64,
+    pub last_fault_ms: u64,
+    pub quarantined_frames: u64,
+    pub metadata_epoch: u32,
+    pub detail: String,
+}
+
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct SymbolState {
     pub last_id: Option<u64>,
     pub last_seen_ms: Option<u64>,
     pub gap_events: u64,
+    pub off_order_tick_count: u64,
+    pub metadata_epoch: u32,
     pub quarantine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quarantine_detail: Option<QuarantineRecord>,
     #[serde(skip)]
     epoch: Option<u64>,
 }
@@ -252,12 +336,22 @@ pub struct Accumulator {
     sealed_before: u64,
     epoch: u64,
     ready_ms: Option<u64>,
+    /// Tracks whether a disconnect/gap invalidated the current minute for quiet verification.
+    last_disconnect_ms: Option<u64>,
+    pub future_ts_tolerance_ms: u64,
+    pub emit_verified_zero: bool,
+    pub max_seal_duration_us: u64,
+    pub last_seal_ms: Option<u64>,
 }
+
 #[derive(Debug)]
-struct SymbolFault(String);
+struct SymbolFault {
+    reason_code: &'static str,
+    detail: String,
+}
 impl std::fmt::Display for SymbolFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.detail)
     }
 }
 impl std::error::Error for SymbolFault {}
@@ -265,25 +359,33 @@ impl std::error::Error for SymbolFault {}
 fn add(a: u128, b: u128) -> Result<u128> {
     a.checked_add(b).context("accumulator overflow")
 }
+
 impl Accumulator {
     pub fn new(specs: Vec<Spec>, global_cap: usize, per_symbol_cap: usize) -> Result<Self> {
         let mut index = HashMap::with_capacity(specs.len());
+        let mut symbols = Vec::with_capacity(specs.len());
         for (i, s) in specs.iter().enumerate() {
             ensure!(
                 s.tick_units > 0 && s.price_scale <= 16 && s.qty_scale <= 16,
                 "invalid spec"
             );
+            if let Some(ot) = s.order_tick_units {
+                ensure!(ot > 0, "invalid order_tick_units");
+            }
             ensure!(
                 index.insert(s.symbol.clone(), i).is_none(),
                 "duplicate spec"
             );
+            symbols.push(SymbolState {
+                metadata_epoch: s.metadata_epoch,
+                ..SymbolState::default()
+            });
         }
-        let n = specs.len();
         Ok(Self {
             specs,
             index,
             active: BTreeMap::new(),
-            symbols: vec![SymbolState::default(); n],
+            symbols,
             counts: Counters::default(),
             bins: 0,
             peak_bins: 0,
@@ -294,49 +396,213 @@ impl Accumulator {
             sealed_before: 0,
             epoch: 0,
             ready_ms: None,
+            last_disconnect_ms: None,
+            future_ts_tolerance_ms: 5_000,
+            emit_verified_zero: false,
+            max_seal_duration_us: 0,
+            last_seal_ms: None,
         })
     }
+
+    /// Enable V4 resilience settings (15s future skew tolerance without crashing shard,
+    /// plus optional verified zero-activity markers on live-contiguous quiet minutes).
+    pub fn with_v4_defaults(mut self) -> Self {
+        self.future_ts_tolerance_ms = DEFAULT_FUTURE_TS_TOLERANCE_MS;
+        self.emit_verified_zero = true;
+        self
+    }
+
     pub fn connected(&mut self, ms: u64) {
         self.ready_ms = Some(ms);
     }
+
     pub fn disconnected(&mut self) {
         self.ready_ms = None;
         self.epoch += 1;
+        self.last_disconnect_ms = Some(u64::MAX);
         for b in self.active.values_mut() {
             b.partial = true;
         }
     }
-    fn partial_symbol(&mut self, i: usize) {
-        for ((_, _), b) in self.active.range_mut((i, 0)..=(i, u64::MAX)) {
+
+    pub fn disconnected_at(&mut self, ms: u64) {
+        self.ready_ms = None;
+        self.epoch += 1;
+        self.last_disconnect_ms = Some(ms);
+        for b in self.active.values_mut() {
             b.partial = true;
         }
     }
-    // Only identified numeric input faults are isolated. Unknown schema,
-    // capacity and infrastructure errors remain fatal.
+
+    /// Refresh changed symbol metadata safely at a clean boundary without mixing two epochs.
+    /// Returns list of symbols whose spec updated (including any recovered from quarantine).
+    pub fn apply_metadata_updates(
+        &mut self,
+        updated: &[Spec],
+        new_epoch: u32,
+        seal_rows_out: &mut BTreeMap<u64, Vec<Row>>,
+    ) -> Result<Vec<String>> {
+        let mut changed = Vec::new();
+        for new_spec in updated {
+            let Some(&i) = self.index.get(&new_spec.symbol) else {
+                continue;
+            };
+            let cur = &self.specs[i];
+            if cur.price_scale == new_spec.price_scale
+                && cur.qty_scale == new_spec.qty_scale
+                && cur.tick_units == new_spec.tick_units
+                && cur.order_tick_units == new_spec.order_tick_units
+            {
+                continue;
+            }
+            ensure!(
+                new_spec.tick_units > 0 && new_spec.price_scale <= 16 && new_spec.qty_scale <= 16,
+                "invalid updated spec"
+            );
+            // Flush any active buckets for this symbol under old epoch, marked partial.
+            let sym_keys: Vec<_> = self
+                .active
+                .range((i, 0)..=(i, u64::MAX))
+                .map(|(k, _)| *k)
+                .collect();
+            for key @ (_, minute) in sym_keys {
+                let mut b = self.active.remove(&key).expect("active key");
+                self.bins -= b.levels.len();
+                b.partial = true;
+                self.counts.sealed_partial += 1;
+                let row = self.bucket_to_row(i, minute, b, "partial");
+                seal_rows_out.entry(minute).or_default().push(row);
+            }
+            let mut spec_copy = new_spec.clone();
+            spec_copy.metadata_epoch = new_epoch;
+            self.specs[i] = spec_copy;
+            self.symbols[i].metadata_epoch = new_epoch;
+            self.symbols[i].epoch = None; // force first post-epoch minute partial
+            self.counts.metadata_epoch_changes += 1;
+            if self.symbols[i].quarantine.take().is_some() {
+                self.symbols[i].quarantine_detail = None;
+                self.counts.quarantine_recoveries += 1;
+            }
+            changed.push(new_spec.symbol.clone());
+        }
+        Ok(changed)
+    }
+
+    pub fn has_quarantined(&self) -> bool {
+        self.symbols.iter().any(|s| s.quarantine.is_some())
+    }
+
+    pub fn quarantined_records(&self, max: usize) -> Vec<QuarantineRecord> {
+        self.symbols
+            .iter()
+            .filter_map(|s| s.quarantine_detail.clone())
+            .take(max)
+            .collect()
+    }
+
+    fn partial_symbol(&mut self, i: usize) {
+        for (_, b) in self.active.range_mut((i, 0)..=(i, u64::MAX)) {
+            b.partial = true;
+        }
+    }
+
+    fn bucket_to_row(&self, i: usize, minute: u64, b: Bucket, quality: &str) -> Row {
+        let spec = &self.specs[i];
+        Row {
+            symbol: spec.symbol.clone(),
+            minute_ms: minute,
+            price_scale: spec.price_scale,
+            qty_scale: spec.qty_scale,
+            tick_units: spec.tick_units,
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+            open_ms: b.open_ms,
+            close_ms: b.close_ms,
+            buy: b.buy,
+            sell: b.sell,
+            quote: b.quote,
+            count: b.count,
+            first_id: b.first_id,
+            last_id: b.last_id,
+            quality: quality.into(),
+            levels: b
+                .levels
+                .into_iter()
+                .map(|(p, l)| (p, l.buy, l.sell, l.count))
+                .collect(),
+            order_tick_units: spec.order_tick_units,
+            off_order_tick_count: b.off_order_tick_count,
+            metadata_epoch: b.metadata_epoch,
+            first_recv_ms: if self.emit_verified_zero {
+                Some(b.first_recv_ms)
+            } else {
+                None
+            },
+            last_recv_ms: if self.emit_verified_zero {
+                Some(b.last_recv_ms)
+            } else {
+                None
+            },
+            verified_zero_activity: false,
+        }
+    }
+
+    /// Only identified numeric/symbol-local input faults are isolated.
+    /// Unknown schema, capacity and infrastructure errors remain fatal.
     pub fn ingest(&mut self, t: &Trade<'_>, recv: u64) -> Result<()> {
-        ensure!(t.kind == "aggTrade" && t.market.unwrap_or(1) == 1, "unexpected market/event");
+        ensure!(
+            t.kind == "aggTrade" && t.market.unwrap_or(1) == 1,
+            "unexpected market/event"
+        );
         if let Some(&i) = self.index.get(t.symbol.as_ref()) {
             if self.symbols[i].quarantine.is_some() {
                 self.counts.quarantined_frames += 1;
+                if let Some(qr) = self.symbols[i].quarantine_detail.as_mut() {
+                    qr.quarantined_frames += 1;
+                    qr.last_seen_id = qr.last_seen_id.max(t.id);
+                    qr.last_fault_ms = qr.last_fault_ms.max(t.ts);
+                }
                 return Ok(());
             }
         }
         match self.trade(t, recv) {
             Err(e) if e.downcast_ref::<SymbolFault>().is_some() => {
+                let sf = e.downcast_ref::<SymbolFault>().unwrap();
                 let i = self.index[t.symbol.as_ref()];
                 self.counts.rejected_trades += 1;
                 self.partial_symbol(i);
-                self.symbols[i].quarantine = Some(format!(
+                let detail = format!(
                     "symbol={} id={} ts={} price={:?} qty={:?} price_scale={} qty_scale={} tick={} error={}",
-                    t.symbol, t.id, t.ts, t.price.chars().take(48).collect::<String>(), t.qty.chars().take(48).collect::<String>(),
-                    self.specs[i].price_scale, self.specs[i].qty_scale,
-                    self.specs[i].tick_units, e
-                ));
+                    t.symbol,
+                    t.id,
+                    t.ts,
+                    t.price.chars().take(48).collect::<String>(),
+                    t.qty.chars().take(48).collect::<String>(),
+                    self.specs[i].price_scale,
+                    self.specs[i].qty_scale,
+                    self.specs[i].tick_units,
+                    sf.detail
+                );
+                self.symbols[i].quarantine_detail = Some(QuarantineRecord {
+                    symbol: t.symbol.to_string(),
+                    reason_code: sf.reason_code.into(),
+                    first_fault_id: t.id,
+                    last_seen_id: t.id,
+                    first_fault_ms: t.ts,
+                    last_fault_ms: t.ts,
+                    quarantined_frames: 0,
+                    metadata_epoch: self.specs[i].metadata_epoch,
+                    detail: detail.chars().take(480).collect(),
+                });
+                self.symbols[i].quarantine = Some(detail);
                 Ok(())
             }
             other => other,
         }
     }
+
     pub fn trade(&mut self, t: &Trade<'_>, recv: u64) -> Result<()> {
         ensure!(
             t.kind == "aggTrade" && t.market.unwrap_or(1) == 1,
@@ -346,10 +612,29 @@ impl Accumulator {
             .index
             .get(t.symbol.as_ref())
             .context("unexpected symbol")?;
-        ensure!(
-            t.ts > 0 && t.ts <= recv.saturating_add(5000),
-            "invalid event time"
-        );
+        if t.ts == 0 {
+            return Err(SymbolFault {
+                reason_code: "zero_ts",
+                detail: "zero event time".into(),
+            }
+            .into());
+        }
+        if t.ts > recv.saturating_add(self.future_ts_tolerance_ms) {
+            if self.future_ts_tolerance_ms > 5_000 {
+                self.counts.future_ts_anomalies += 1;
+                return Err(SymbolFault {
+                    reason_code: "future_ts",
+                    detail: format!(
+                        "event time {} ahead of recv {} by {}ms",
+                        t.ts,
+                        recv,
+                        t.ts.saturating_sub(recv)
+                    ),
+                }
+                .into());
+            }
+            bail!("invalid event time");
+        }
         let old = self.symbols[i].last_id;
         if let Some(a) = old {
             if t.id <= a {
@@ -380,15 +665,35 @@ impl Accumulator {
             return Ok(());
         }
         let spec = &self.specs[i];
-        let p = units(t.price, spec.price_scale)
-            .map_err(|e| SymbolFault(format!("price: {e}")))?;
-        let q = wide_units(t.qty, spec.qty_scale)
-            .map_err(|e| SymbolFault(format!("quantity: {e}")))?;
-        if p == 0 || q == 0 || p % spec.tick_units != 0 {
-            return Err(SymbolFault("zero or off-tick price/quantity".into()).into());
+        let p = units(t.price, spec.price_scale).map_err(|e| SymbolFault {
+            reason_code: "price_precision",
+            detail: format!("price: {e}"),
+        })?;
+        let q = wide_units(t.qty, spec.qty_scale).map_err(|e| SymbolFault {
+            reason_code: "qty_precision",
+            detail: format!("quantity: {e}"),
+        })?;
+        if p == 0 || q == 0 {
+            return Err(SymbolFault {
+                reason_code: "zero_value",
+                detail: "zero price or quantity".into(),
+            }
+            .into());
         }
-        let trade_quote = (p as u128).checked_mul(q)
-            .ok_or_else(|| SymbolFault("trade notional overflow".into()))?;
+        if p % spec.tick_units != 0 {
+            return Err(SymbolFault {
+                reason_code: "off_tick_strict",
+                detail: "zero or off-tick price/quantity".into(),
+            }
+            .into());
+        }
+        let is_off_order_tick = spec
+            .order_tick_units
+            .is_some_and(|ot| p % ot != 0);
+        let trade_quote = (p as u128).checked_mul(q).ok_or_else(|| SymbolFault {
+            reason_code: "overflow",
+            detail: "trade notional overflow".into(),
+        })?;
         let key = (i, minute);
         let first = self.symbols[i].epoch != Some(self.epoch);
         let partial = first || gap || self.ready_ms.is_none_or(|ms| minute < ms);
@@ -399,12 +704,16 @@ impl Accumulator {
             close: p,
             open_ms: t.ts,
             close_ms: t.ts,
+            first_recv_ms: recv,
+            last_recv_ms: recv,
             buy: 0,
             sell: 0,
             quote: 0,
             count: 0,
+            off_order_tick_count: 0,
             first_id: t.id,
             last_id: t.id,
+            metadata_epoch: spec.metadata_epoch,
             partial,
             levels: BTreeMap::new(),
         });
@@ -417,17 +726,13 @@ impl Accumulator {
             b.partial = true;
             bail!("price-level capacity exceeded");
         }
-        // Calculate every fallible arithmetic value before mutating totals.
         let prev = b.levels.get(&p).copied().unwrap_or_default();
         let (buy, sell, level_buy, level_sell) = if t.buyer_maker {
             (b.buy, add(b.sell, q)?, prev.buy, add(prev.sell, q)?)
         } else {
             (add(b.buy, q)?, b.sell, add(prev.buy, q)?, prev.sell)
         };
-        let quote = add(
-            b.quote,
-            trade_quote,
-        )?;
+        let quote = add(b.quote, trade_quote)?;
         let count = b.count.checked_add(1).context("count overflow")?;
         let level_count = prev.count.checked_add(1).context("level count overflow")?;
         b.levels.insert(
@@ -446,6 +751,13 @@ impl Accumulator {
         b.sell = sell;
         b.quote = quote;
         b.count = count;
+        if is_off_order_tick {
+            b.off_order_tick_count += 1;
+            self.symbols[i].off_order_tick_count += 1;
+            self.counts.off_order_tick_trades += 1;
+        }
+        b.first_recv_ms = b.first_recv_ms.min(recv);
+        b.last_recv_ms = b.last_recv_ms.max(recv);
         if t.ts < b.open_ms {
             b.open = p;
             b.open_ms = t.ts;
@@ -471,8 +783,26 @@ impl Accumulator {
         self.lag_hist[j] += 1;
         Ok(())
     }
+
+    /// True if the collector was continuously connected & acknowledged across `[start, end)`.
+    pub fn is_live_across(&self, start_ms: u64, end_ms: u64) -> bool {
+        let Some(ready) = self.ready_ms else {
+            return false;
+        };
+        if ready > start_ms {
+            return false;
+        }
+        match self.last_disconnect_ms {
+            Some(u64::MAX) => false,
+            Some(dc) if dc >= start_ms && dc < end_ms => false,
+            _ => true,
+        }
+    }
+
     pub fn seal(&mut self, stamp: u64, finish: bool) -> BTreeMap<u64, Vec<Row>> {
+        let timer = std::time::Instant::now();
         let boundary = stamp.saturating_sub(GRACE) / MINUTE * MINUTE;
+        let prev_sealed_before = self.sealed_before;
         self.sealed_before = self.sealed_before.max(boundary);
         let keys: Vec<_> = self
             .active
@@ -483,7 +813,6 @@ impl Accumulator {
         let mut groups: BTreeMap<u64, Vec<Row>> = BTreeMap::new();
         for key @ (i, minute) in keys {
             let b = self.active.remove(&key).expect("key from active");
-            let spec = &self.specs[i];
             self.bins -= b.levels.len();
             let partial = b.partial || (finish && minute >= boundary);
             let quality = if partial {
@@ -493,38 +822,74 @@ impl Accumulator {
                 self.counts.sealed_observed_contiguous += 1;
                 "observed_contiguous"
             };
-            let row = Row {
-                symbol: spec.symbol.clone(),
-                minute_ms: minute,
-                price_scale: spec.price_scale,
-                qty_scale: spec.qty_scale,
-                tick_units: spec.tick_units,
-                open: b.open,
-                high: b.high,
-                low: b.low,
-                close: b.close,
-                open_ms: b.open_ms,
-                close_ms: b.close_ms,
-                buy: b.buy,
-                sell: b.sell,
-                quote: b.quote,
-                count: b.count,
-                first_id: b.first_id,
-                last_id: b.last_id,
-                quality: quality.into(),
-                levels: b
-                    .levels
-                    .into_iter()
-                    .map(|(p, l)| (p, l.buy, l.sell, l.count))
-                    .collect(),
-            };
+            let row = self.bucket_to_row(i, minute, b, quality);
             groups.entry(minute).or_default().push(row);
         }
+        // Emit explicit `verified_zero_trade` markers ONLY when enabled AND live continuity
+        // held across the entire newly closed minute(s).
+        if self.emit_verified_zero && !finish && prev_sealed_before > 0 && boundary > prev_sealed_before {
+            let mut m = prev_sealed_before;
+            let mut emitted_minutes = 0usize;
+            while m < boundary && emitted_minutes < 10 {
+                if self.is_live_across(m, m + MINUTE) {
+                    let present: std::collections::HashSet<&str> = groups
+                        .get(&m)
+                        .map(|rows| rows.iter().map(|r| r.symbol.as_str()).collect())
+                        .unwrap_or_default();
+                    let mut zeros = Vec::new();
+                    for (i, spec) in self.specs.iter().enumerate() {
+                        if !present.contains(spec.symbol.as_str())
+                            && self.symbols[i].quarantine.is_none()
+                            && self.symbols[i].epoch == Some(self.epoch)
+                        {
+                            self.counts.sealed_verified_zero += 1;
+                            zeros.push(Row {
+                                symbol: spec.symbol.clone(),
+                                minute_ms: m,
+                                price_scale: spec.price_scale,
+                                qty_scale: spec.qty_scale,
+                                tick_units: spec.tick_units,
+                                open: 0,
+                                high: 0,
+                                low: 0,
+                                close: 0,
+                                open_ms: m,
+                                close_ms: m,
+                                buy: 0,
+                                sell: 0,
+                                quote: 0,
+                                count: 0,
+                                first_id: self.symbols[i].last_id.unwrap_or(0),
+                                last_id: self.symbols[i].last_id.unwrap_or(0),
+                                quality: QualityStatus::VerifiedZeroTrade.as_str().into(),
+                                levels: Vec::new(),
+                                order_tick_units: spec.order_tick_units,
+                                off_order_tick_count: 0,
+                                metadata_epoch: spec.metadata_epoch,
+                                first_recv_ms: Some(stamp),
+                                last_recv_ms: Some(stamp),
+                                verified_zero_activity: true,
+                            });
+                        }
+                    }
+                    if !zeros.is_empty() {
+                        groups.entry(m).or_default().extend(zeros);
+                    }
+                }
+                m += MINUTE;
+                emitted_minutes += 1;
+            }
+        }
+        let elapsed_us = timer.elapsed().as_micros() as u64;
+        self.max_seal_duration_us = self.max_seal_duration_us.max(elapsed_us);
+        self.last_seal_ms = Some(stamp);
         groups
     }
+
     pub fn observed(&self) -> usize {
         self.symbols.iter().filter(|s| s.last_id.is_some()).count()
     }
+
     pub fn p95(&self) -> Option<u64> {
         let n = self.lag_hist.iter().sum::<u64>();
         if n == 0 {
@@ -549,9 +914,7 @@ pub struct Profile {
     pub captured: u128,
     pub total: u128,
 }
-/// Value area expands across adjacent *occupied* bins, choosing greater volume,
-/// ties choose lower price. Span includes any intervening zero-volume ticks.
-/// No claim of matching a vendor's convention.
+
 pub fn profile(levels: &BTreeMap<u64, Level>, percent: u32) -> Result<Profile> {
     ensure!(
         percent > 0 && percent <= 100 && !levels.is_empty(),
@@ -608,8 +971,6 @@ pub fn profile(levels: &BTreeMap<u64, Level>, percent: u32) -> Result<Profile> {
     })
 }
 
-/// Validate retained rows and aggregate a contiguous time window. A gap/partial
-/// row leaves quality partial; never claim reconciliation from IDs alone.
 pub fn summarize(rows: &[Row], start: u64, end: u64) -> Result<serde_json::Value> {
     ensure!(
         end > start && start % MINUTE == 0 && end % MINUTE == 0,

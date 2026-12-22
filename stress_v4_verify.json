@@ -1,0 +1,224 @@
+{
+  "schema": "openbot-stress-v4-verify-v1",
+  "scope": "Corrected V4 contract math + 4-tuple conservation + OBC4 cross-language Rust->Python golden parity verifier.",
+  "capacity": {
+    "normal": {
+      "lane_MB_day": {
+        "benchmark": 7.63,
+        "flow": 13.187,
+        "profile": 34.345
+      },
+      "total_payload_MB_day": 55.162,
+      "illustrative_wire_MB_with_10pct_plus_2MB": 62.678,
+      "over_150MB_illustrative": false,
+      "over_135MB_app_payload": false,
+      "one_day_catchup_pack_count_model": 72,
+      "shards": {
+        "0": {
+          "benchmark": {
+            "MB_day": 2.864,
+            "hours_at_lane_cap": 1054.5,
+            "effective_host_hours": 24
+          },
+          "flow": {
+            "MB_day": 6.607,
+            "hours_at_lane_cap": 285.7,
+            "effective_host_hours": 168
+          },
+          "profile": {
+            "MB_day": 18.407,
+            "hours_at_lane_cap": 471.7,
+            "effective_host_hours": 48
+          }
+        },
+        "1": {
+          "benchmark": {
+            "MB_day": 4.767,
+            "hours_at_lane_cap": 633.6,
+            "effective_host_hours": 24
+          },
+          "flow": {
+            "MB_day": 6.58,
+            "hours_at_lane_cap": 286.9,
+            "effective_host_hours": 168
+          },
+          "profile": {
+            "MB_day": 15.938,
+            "hours_at_lane_cap": 544.7,
+            "effective_host_hours": 48
+          }
+        }
+      }
+    },
+    "all_2x": {
+      "lane_MB_day": {
+        "benchmark": 15.261,
+        "flow": 26.373,
+        "profile": 68.69
+      },
+      "total_payload_MB_day": 110.325,
+      "illustrative_wire_MB_with_10pct_plus_2MB": 123.357,
+      "over_150MB_illustrative": false,
+      "over_135MB_app_payload": false,
+      "one_day_catchup_pack_count_model": 93,
+      "shards": {
+        "0": {
+          "benchmark": {
+            "MB_day": 5.728,
+            "hours_at_lane_cap": 527.2,
+            "effective_host_hours": 24
+          },
+          "flow": {
+            "MB_day": 13.214,
+            "hours_at_lane_cap": 142.8,
+            "effective_host_hours": 142.8
+          },
+          "profile": {
+            "MB_day": 36.813,
+            "hours_at_lane_cap": 235.8,
+            "effective_host_hours": 48
+          }
+        },
+        "1": {
+          "benchmark": {
+            "MB_day": 9.533,
+            "hours_at_lane_cap": 316.8,
+            "effective_host_hours": 24
+          },
+          "flow": {
+            "MB_day": 13.16,
+            "hours_at_lane_cap": 143.4,
+            "effective_host_hours": 143.4
+          },
+          "profile": {
+            "MB_day": 31.877,
+            "hours_at_lane_cap": 272.4,
+            "effective_host_hours": 48
+          }
+        }
+      }
+    },
+    "profile_3x": {
+      "lane_MB_day": {
+        "benchmark": 7.63,
+        "flow": 13.187,
+        "profile": 103.035
+      },
+      "total_payload_MB_day": 123.852,
+      "illustrative_wire_MB_with_10pct_plus_2MB": 138.238,
+      "over_150MB_illustrative": false,
+      "over_135MB_app_payload": false,
+      "one_day_catchup_pack_count_model": 110,
+      "shards": {
+        "0": {
+          "benchmark": {
+            "MB_day": 2.864,
+            "hours_at_lane_cap": 1054.5,
+            "effective_host_hours": 24
+          },
+          "flow": {
+            "MB_day": 6.607,
+            "hours_at_lane_cap": 285.7,
+            "effective_host_hours": 168
+          },
+          "profile": {
+            "MB_day": 55.22,
+            "hours_at_lane_cap": 157.2,
+            "effective_host_hours": 48
+          }
+        },
+        "1": {
+          "benchmark": {
+            "MB_day": 4.767,
+            "hours_at_lane_cap": 633.6,
+            "effective_host_hours": 24
+          },
+          "flow": {
+            "MB_day": 6.58,
+            "hours_at_lane_cap": 286.9,
+            "effective_host_hours": 168
+          },
+          "profile": {
+            "MB_day": 47.815,
+            "hours_at_lane_cap": 181.6,
+            "effective_host_hours": 48
+          }
+        }
+      }
+    },
+    "all_3x": {
+      "lane_MB_day": {
+        "benchmark": 22.891,
+        "flow": 39.56,
+        "profile": 103.035
+      },
+      "total_payload_MB_day": 165.487,
+      "illustrative_wire_MB_with_10pct_plus_2MB": 184.035,
+      "over_150MB_illustrative": true,
+      "over_135MB_app_payload": true,
+      "one_day_catchup_pack_count_model": 120,
+      "shards": {
+        "0": {
+          "benchmark": {
+            "MB_day": 8.592,
+            "hours_at_lane_cap": 351.5,
+            "effective_host_hours": 24
+          },
+          "flow": {
+            "MB_day": 19.821,
+            "hours_at_lane_cap": 95.2,
+            "effective_host_hours": 95.2
+          },
+          "profile": {
+            "MB_day": 55.22,
+            "hours_at_lane_cap": 157.2,
+            "effective_host_hours": 48
+          }
+        },
+        "1": {
+          "benchmark": {
+            "MB_day": 14.3,
+            "hours_at_lane_cap": 211.2,
+            "effective_host_hours": 24
+          },
+          "flow": {
+            "MB_day": 19.739,
+            "hours_at_lane_cap": 95.6,
+            "effective_host_hours": 95.6
+          },
+          "profile": {
+            "MB_day": 47.815,
+            "hours_at_lane_cap": 181.6,
+            "effective_host_hours": 48
+          }
+        }
+      }
+    }
+  },
+  "schema_and_framing_checks": {
+    "agt_exec_precision_exact": true,
+    "agt_off_order_tick_detected": true,
+    "br_exec_precision_exact": true,
+    "multipart_and_revision_pk": true,
+    "duplicate_pk_rejected": true,
+    "obc4_roundtrip": true,
+    "obc4_truncated_rejected": true
+  },
+  "rust_to_python_golden_parity": {
+    "passed": true,
+    "obc4_bytes": 16538,
+    "obc4_sha256": "ba0a234e9ac91ba2de096fd56e4f21487e66d6d07bb37fc2d707cc5250b827d6",
+    "frames": [
+      1,
+      2,
+      2,
+      2,
+      3
+    ],
+    "segments_verified": 3,
+    "rows_verified": 5,
+    "off_order_tick_rows_seen": 3,
+    "verified_zero_rows_seen": 1,
+    "u128_over_i64_max_verified": true
+  }
+}

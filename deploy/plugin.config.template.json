@@ -1,0 +1,38 @@
+{
+  "db_path": "C:\\OpenBotCollectorV4\\data\\collector_v4.sqlite3",
+  "shards": [
+    {
+      "shard": 0,
+      "url": "https://REPLACE_WITH_SHARD_0_SERVICE_ORIGIN",
+      "token_env": "OPENBOT_V4_SHARD0_DATA_TOKEN"
+    },
+    {
+      "shard": 1,
+      "url": "https://REPLACE_WITH_SHARD_1_SERVICE_ORIGIN",
+      "token_env": "OPENBOT_V4_SHARD1_DATA_TOKEN"
+    }
+  ],
+  "poll_interval_s": 60,
+  "warm_start_hours": 6,
+  "soft_disk_bytes": 1610612736,
+  "hard_disk_bytes": 2147483648,
+  "free_space_floor_bytes": 268435456,
+  "wal_checkpoint_bytes": 67108864,
+  "retention": {
+    "flow_days": 7,
+    "profile_days": 3,
+    "benchmark_days": 3,
+    "focus_days": 1,
+    "daily_days": 14,
+    "metadata_days": 30
+  },
+  "bandwidth": {
+    "soft_bytes_24h": 120000000,
+    "hard_bytes_24h": 135000000,
+    "core_reserve_bytes": 15000000,
+    "unmetered_catchup_enabled": false,
+    "unmetered_hard_bytes_24h": 600000000,
+    "allow_insecure_loopback": false
+  },
+  "focus_enabled": false
+}

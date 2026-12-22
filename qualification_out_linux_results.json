@@ -1,0 +1,116 @@
+{
+  "c01_c05_consumer_fixtures": {
+    "c01_flow_rows": 82720,
+    "c01_flow_symbols": 517,
+    "c01_flow_windows": 160,
+    "c05_gap_detections": 20,
+    "c05_simulated_monitoring_minutes": 900,
+    "c05_stale_alerts": 0,
+    "full_517sym_13_3h_scan_ms": 1400,
+    "ingest_82720_flow_rows_ms": 13078,
+    "passed": true,
+    "sqlite_bytes_per_flow_row": 216.6,
+    "sqlite_main_bytes": 17915904
+  },
+  "core_host_rate_stress": {
+    "burst_5x_1536eps_60s": {
+      "elapsed_ms": 34,
+      "events": 92160,
+      "events_per_sec_local_unthrottled": 2710588.0,
+      "max_seal_duration_us": 147,
+      "note": "Unthrottled desktop Rust core benchmark; NOT real 0.1 vCPU Northflank performance",
+      "peak_bins": 4440,
+      "sealed_rows": 256
+    },
+    "load_3x_921eps_60s": {
+      "elapsed_ms": 20,
+      "events": 55260,
+      "events_per_sec_local_unthrottled": 2763000.0,
+      "max_seal_duration_us": 191,
+      "note": "Unthrottled desktop Rust core benchmark; NOT real 0.1 vCPU Northflank performance",
+      "peak_bins": 4434,
+      "sealed_rows": 256
+    },
+    "normal_307eps_60s": {
+      "elapsed_ms": 7,
+      "events": 18420,
+      "events_per_sec_local_unthrottled": 2631429.0,
+      "max_seal_duration_us": 199,
+      "note": "Unthrottled desktop Rust core benchmark; NOT real 0.1 vCPU Northflank performance",
+      "peak_bins": 4128,
+      "sealed_rows": 256
+    }
+  },
+  "four_symbols_precision": {
+    "genuine_excess_precision_quarantined_and_recovered": true,
+    "metadata_epoch_after_recovery": 2,
+    "off_order_tick_preserved_exact": 3,
+    "passed": true,
+    "symbols_tested": 4
+  },
+  "golden_fixtures": {
+    "flow_gz_sha256": "fe53129e6ce88cdd84b66bb9c230c9c758b6aa0f40a925991d81c57a1af99429",
+    "obc4_bytes": 16538,
+    "obc4_sha256": "ba0a234e9ac91ba2de096fd56e4f21487e66d6d07bb37fc2d707cc5250b827d6",
+    "passed": true,
+    "profile_475_gz_sha256": "978012d30b01c046fe09cb85a0ff54ba33dd79dcd293a52633935e13cbaeb019"
+  },
+  "loopback_e2e_and_fault_injection": {
+    "budget_24h_used_bytes": 115240,
+    "c04_frozen_t0_vs_live_t1": true,
+    "clock_jump_guard_verified": true,
+    "duplicate_and_conflict_verified": true,
+    "immutable_revision_preserved": true,
+    "passed": true,
+    "profile_475_levels_verified": true,
+    "single_writer_lock_verified": true,
+    "u128_lossless_over_i64_max": true
+  },
+  "retention_30d_and_offline": {
+    "daily_retained_after_30d": 13,
+    "days_simulated": 30,
+    "disk_pressure_pruned_rows": 23,
+    "flow_retained_after_30d": 6,
+    "flow_sample_wire_bytes": 10282,
+    "offline_recovery_scenarios": {
+      "1d": {
+        "fits_135MB_app_hard_cap_single_day": true,
+        "offline_hours": 24,
+        "policy": "auto_catchup_latest_first",
+        "recoverable_host_backlog_MB": 55.16,
+        "with_fresh_day_MB": 110.32
+      },
+      "1h": {
+        "fits_135MB_app_hard_cap_single_day": true,
+        "offline_hours": 1,
+        "policy": "auto_catchup_latest_first",
+        "recoverable_host_backlog_MB": 2.3,
+        "with_fresh_day_MB": 57.46
+      },
+      "3d": {
+        "fits_135MB_app_hard_cap_single_day": false,
+        "offline_hours": 72,
+        "policy": "budget_deferred_prioritize_recent_6h_core",
+        "recoverable_host_backlog_MB": 115.88,
+        "with_fresh_day_MB": 171.04
+      },
+      "7d": {
+        "fits_135MB_app_hard_cap_single_day": false,
+        "offline_hours": 168,
+        "policy": "budget_deferred_prioritize_recent_6h_core",
+        "recoverable_host_backlog_MB": 168.63,
+        "with_fresh_day_MB": 223.79
+      }
+    },
+    "passed": true,
+    "profile_retained_after_30d": 2,
+    "redundant_daily_rebuilds": 0
+  },
+  "schema": "openbot-v4-qualification-results-v1",
+  "scope": "Standalone deterministic Rust V4 + Plugin V1 qualification harness on local host. Does NOT prove real Northflank 0.1 vCPU throttling, real carrier billing, or live exchange feeds.",
+  "universe": {
+    "shard0": 256,
+    "shard1": 261,
+    "total": 517
+  }
+}
