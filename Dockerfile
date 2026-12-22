@@ -5,7 +5,7 @@ COPY crates ./crates
 COPY src ./src
 COPY tests ./tests
 COPY fixtures ./fixtures
-RUN cargo test --workspace --release && cargo build --release --bin jackal-collector --bin collector-harness
+RUN cargo test --workspace --release --locked && cargo build --release --locked --bin jackal-collector
 
 FROM debian:bookworm-slim
 WORKDIR /app
