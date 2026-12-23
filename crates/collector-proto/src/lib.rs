@@ -599,6 +599,17 @@ impl PullRequest {
             "ranges count out of bounds"
         );
         ensure!(self.exclude_ids.len() <= 256, "exclude_ids bound exceeded");
+        // The hosted endpoint rejects serialized bodies over 32 KiB before
+        // parsing. 256 real segment IDs (~134 chars each) exceed that, so
+        // also bound the estimated serialized size (conservative overhead
+        // per range/field) to keep count-valid requests body-valid too.
+        let est_body = 512usize
+            + self.ranges.len() * 192
+            + self.exclude_ids.iter().map(|s| s.len() + 3).sum::<usize>();
+        ensure!(
+            est_body <= 32 * 1024,
+            "pull request estimated body size {est_body} exceeds 32768-byte hosted bound"
+        );
         for r in &self.ranges {
             ensure!(is_valid_lane(&r.lane), "invalid range lane");
             ensure!(r.end_ms > r.start_ms, "invalid range bounds");

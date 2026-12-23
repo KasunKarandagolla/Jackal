@@ -33,6 +33,54 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Hosted `POST /v4/pull` rejects bodies over 32 KiB (`pull_body_bound`).
+/// Real segment IDs are ~134 chars, so the protocol's 256-ID count bound
+/// serializes to ~35 KiB and always failed. Keep a 2x safety margin and
+/// cap the serialized `exclude_ids` payload explicitly by bytes.
+pub const MAX_PULL_BODY_BYTES: usize = 16 * 1024;
+pub const MAX_EXCLUDE_SERIALIZED_BYTES: usize = 4 * 1024;
+const MAX_EXCLUDE_IDS: usize = 256;
+
+fn exclude_serialized_len(ids: &[String]) -> usize {
+    ids.iter().map(|s| s.len() + 3).sum()
+}
+
+/// Drop oldest IDs until the serialized exclude list fits the byte budget.
+fn trim_exclude_ids(ids: &mut Vec<String>) {
+    while ids.len() > MAX_EXCLUDE_IDS || exclude_serialized_len(ids) > MAX_EXCLUDE_SERIALIZED_BYTES {
+        if ids.is_empty() {
+            break;
+        }
+        ids.remove(0);
+    }
+}
+
+/// Clamp pull ranges to the server lane horizons from `/v4/status`
+/// (`oldest_ms`..`newest_ms + cadence`). This eliminates empty pulls for
+/// not-yet-sealed tails and for pre-retention history the server no longer
+/// holds. Lanes absent from the horizon map keep their original ranges
+/// (back-compat with mock servers).
+fn clamp_ranges_to_horizons(
+    ranges: Vec<PullRange>,
+    horizons: &std::collections::HashMap<String, (Option<u64>, Option<u64>)>,
+) -> Vec<PullRange> {
+    let mut out = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let Some(&(oldest, newest)) = horizons.get(&r.lane) else {
+            out.push(r);
+            continue;
+        };
+        let Some(newest) = newest else { continue };
+        let cadence = collector_proto::lane_cadence_ms(&r.lane).unwrap_or(MINUTE_MS);
+        let start_ms = r.start_ms.max(oldest.unwrap_or(r.start_ms));
+        let end_ms = r.end_ms.min(newest.saturating_add(cadence));
+        if start_ms < end_ms {
+            out.push(PullRange { start_ms, end_ms, ..r });
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ShardSyncReport {
     pub shard: u8,
@@ -116,11 +164,22 @@ impl SyncEngine {
 
     pub fn run_daemon(&mut self, db: &mut PluginDb, stop: Arc<AtomicBool>) -> Result<()> {
         let poll = Duration::from_secs(self.cfg.poll_interval_s);
+        // Scheduled-task launches have no visible stdout; also append each
+        // cycle report next to the DB so failures are diagnosable later.
+        let log_path = std::path::Path::new(&self.cfg.db_path)
+            .parent()
+            .map(|p| p.join("plugin_daemon.jsonl"));
         while !stop.load(Ordering::Relaxed) {
             let ts = now_ms();
             let rep = self.run_once(db, ts)?;
             if let Ok(line) = serde_json::to_string(&rep) {
                 println!("{line}");
+                if let Some(p) = &log_path {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
             }
             let slept_steps = poll.as_secs().max(1) * 4;
             for _ in 0..slept_steps {
@@ -244,6 +303,47 @@ impl SyncEngine {
         }
         rep.reachable = true;
         rep.boot_id = status_json["boot_id"].as_str().map(str::to_owned);
+
+        // Halted / not-running host: do not issue pulls that can only return
+        // empty packs. Back off this shard (other shard unaffected) and let
+        // the retained catalog stay as-is until the host reports running.
+        let phase = status_json["phase"].as_str().unwrap_or("");
+        let report_age_ms = match (
+            status_json["server_ms"].as_u64(),
+            status_json["reported_ms"].as_u64(),
+        ) {
+            (Some(srv), Some(rep_ms)) => Some(srv.saturating_sub(rep_ms)),
+            _ => None,
+        };
+        if phase == "halted" || report_age_ms.is_some_and(|a| a > 900_000) {
+            self.next_eligible_ms[ep.shard as usize] = ts_ms + 300_000;
+            rep.error = Some(format!(
+                "host_not_running phase={phase} report_age_ms={}",
+                report_age_ms.map(|a| a.to_string()).unwrap_or_else(|| "?".into())
+            ));
+            return rep;
+        }
+        if !phase.is_empty() && phase != "running" {
+            self.next_eligible_ms[ep.shard as usize] = ts_ms + 60_000;
+            rep.error = Some(format!("host_not_running phase={phase}"));
+            return rep;
+        }
+
+        // Lane horizons (oldest/newest retained segment starts) drive the
+        // no-empty-pull clamping below.
+        let mut horizons: std::collections::HashMap<String, (Option<u64>, Option<u64>)> =
+            std::collections::HashMap::new();
+        if let Some(arr) = status_json["lane_horizons"].as_array() {
+            for h in arr {
+                if let Some(lane) = h["lane"].as_str() {
+                    horizons.insert(
+                        lane.to_owned(),
+                        (h["oldest_ms"].as_u64(), h["newest_ms"].as_u64()),
+                    );
+                }
+            }
+        }
+
         let allowed_symbols: Option<HashSet<String>> = status_json["assigned_symbols"]
             .as_array()
             .filter(|a| !a.is_empty())
@@ -267,31 +367,37 @@ impl SyncEngine {
 
         // Priority A: live/recent core (newest_first = true so latest data lands first!).
         for lane in &lanes {
+            if ts_ms < self.next_eligible_ms[ep.shard as usize] {
+                break; // a pull just backed this shard off; don't hammer other lanes
+            }
             let missing = db
                 .missing_windows(ep.shard, lane, recent_start, end_ms)
                 .unwrap_or_else(|_| vec![(recent_start, end_ms)]);
-            let mut ranges = Vec::new();
-            for (ms, me) in missing.into_iter().rev().take(8) {
-                ranges.push(PullRange {
+            let ranges: Vec<PullRange> = missing
+                .into_iter()
+                .map(|(ms, me)| PullRange {
                     lane: (*lane).into(),
                     start_ms: ms,
                     end_ms: me,
                     boot_id: None,
                     newest_first: true,
-                });
-            }
+                })
+                .collect();
+            // Skip ranges the server cannot have sealed data for (empty pulls).
+            let mut ranges = clamp_ranges_to_horizons(ranges, &horizons);
+            ranges.reverse();
+            ranges.truncate(8);
             if ranges.is_empty() {
                 continue;
             }
-            let exclude = db
-                .held_segment_ids(ep.shard, lane, recent_start, end_ms)
-                .unwrap_or_default();
+            // Ranges are already missing-only (computed from local receipts),
+            // so no exclude list is sent; local dedup remains the backstop.
             let _ = self.execute_pull(
                 db,
                 ep,
                 &token,
                 ranges,
-                exclude,
+                Vec::new(),
                 PullTier::Recent,
                 true,
                 allowed_symbols.as_ref(),
@@ -307,6 +413,9 @@ impl SyncEngine {
             .is_some_and(|s| budget::max_allowed_payload(s, false, self.cfg.bandwidth.core_reserve_bytes).is_some())
         {
             for lane in ["flow", "profile", "benchmark"] {
+                if ts_ms < self.next_eligible_ms[ep.shard as usize] {
+                    break;
+                }
                 let hist_start = ts_ms
                     .saturating_sub(self.cfg.retention.age_ms_for_lane(lane).min(7 * DAY_MS))
                     / MINUTE_MS
@@ -319,8 +428,6 @@ impl SyncEngine {
                     .unwrap_or_default();
                 let ranges: Vec<PullRange> = missing
                     .into_iter()
-                    .rev()
-                    .take(8)
                     .map(|(ms, me)| PullRange {
                         lane: lane.into(),
                         start_ms: ms,
@@ -329,18 +436,20 @@ impl SyncEngine {
                         newest_first: true,
                     })
                     .collect();
+                // Drop pre-retention history the server no longer holds;
+                // after catch-up this leaves no ranges and no empty pulls.
+                let mut ranges = clamp_ranges_to_horizons(ranges, &horizons);
+                ranges.reverse();
+                ranges.truncate(8);
                 if ranges.is_empty() {
                     continue;
                 }
-                let exclude = db
-                    .held_segment_ids(ep.shard, lane, hist_start, recent_start)
-                    .unwrap_or_default();
                 let _ = self.execute_pull(
                     db,
                     ep,
                     &token,
                     ranges,
-                    exclude,
+                    Vec::new(),
                     PullTier::Backfill,
                     false,
                     allowed_symbols.as_ref(),
@@ -393,7 +502,8 @@ impl SyncEngine {
                 .min(HARD_PACK_PAYLOAD_BYTES)
                 .max(1);
             self.seq += 1;
-            let pull_req = PullRequest {
+            trim_exclude_ids(&mut exclude_ids);
+            let mut pull_req = PullRequest {
                 schema_version: 1,
                 shard: ep.shard,
                 request_id: format!("p-{ts_ms}-{}", self.seq),
@@ -403,10 +513,24 @@ impl SyncEngine {
                 tier,
                 include_prior_boots: true,
                 ranges: ranges.clone(),
-                exclude_ids: exclude_ids.iter().take(256).cloned().collect(),
+                exclude_ids: exclude_ids.clone(),
                 continuation: continuation.clone(),
             };
-            let req_bytes = serde_json::to_vec(&pull_req)?;
+            // Hard guarantee: never send a body the hosted 32 KiB bound will
+            // reject. Shed oldest exclude IDs (continuation + missing-only
+            // ranges remain authoritative) until the serialized body fits.
+            let mut req_bytes = serde_json::to_vec(&pull_req)?;
+            while req_bytes.len() > MAX_PULL_BODY_BYTES && !pull_req.exclude_ids.is_empty() {
+                pull_req.exclude_ids.remove(0);
+                req_bytes = serde_json::to_vec(&pull_req)?;
+            }
+            if req_bytes.len() > MAX_PULL_BODY_BYTES {
+                rep.error = Some(format!(
+                    "pull request still oversized ({} bytes); not sent",
+                    req_bytes.len()
+                ));
+                return Ok(());
+            }
             let url = format!("{}/v4/pull", ep.url.trim_end_matches('/'));
             let tx_total = 220u64 + url.len() as u64 + req_bytes.len() as u64;
             rep.bytes_tx += tx_total;
@@ -456,10 +580,21 @@ impl SyncEngine {
                     Some(code),
                     Some("pull_http_error"),
                 );
-                if code == 429 || code == 503 {
+                // Surface the server error body (e.g. pull_body_bound) and
+                // back off on every failure class so a deterministic bad
+                // request cannot be retried every poll cycle at full size.
+                if code == 401 || code == 403 {
+                    self.next_eligible_ms[ep.shard as usize] = ts_ms + 300_000;
+                } else {
                     self.bump_backoff(ep.shard, ts_ms, retry_after_s);
                 }
-                rep.error = Some(format!("pull HTTP {code}"));
+                let err_text = String::from_utf8_lossy(&err_body);
+                let err_text = err_text.trim();
+                rep.error = Some(if err_text.is_empty() {
+                    format!("pull HTTP {code}")
+                } else {
+                    format!("pull HTTP {code}: {}", &err_text[..err_text.len().min(200)])
+                });
                 return Ok(());
             }
 
@@ -495,13 +630,19 @@ impl SyncEngine {
                     Ok(IngestOutcome::Accepted { rows }) => {
                         rep.segments_accepted += 1;
                         rep.rows_ingested += rows as u64;
-                        if exclude_ids.len() < 256 {
+                        if exclude_ids.len() < MAX_EXCLUDE_IDS
+                            && exclude_serialized_len(&exclude_ids) + hdr.id.len() + 3
+                                <= MAX_EXCLUDE_SERIALIZED_BYTES
+                        {
                             exclude_ids.push(hdr.id.clone());
                         }
                     }
                     Ok(IngestOutcome::Duplicate) => {
                         rep.segments_duplicate += 1;
-                        if exclude_ids.len() < 256 {
+                        if exclude_ids.len() < MAX_EXCLUDE_IDS
+                            && exclude_serialized_len(&exclude_ids) + hdr.id.len() + 3
+                                <= MAX_EXCLUDE_SERIALIZED_BYTES
+                        {
                             exclude_ids.push(hdr.id.clone());
                         }
                     }

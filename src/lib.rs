@@ -328,6 +328,10 @@ pub struct SymbolState {
     pub quarantine_detail: Option<QuarantineRecord>,
     #[serde(skip)]
     epoch: Option<u64>,
+    /// Minute whose price-level capacity was exhausted; trades for that
+    /// symbol-minute are dropped (bucket stays `partial`) until the next minute.
+    #[serde(skip)]
+    capacity_blocked_minute: Option<u64>,
 }
 
 pub struct Accumulator {
@@ -559,7 +563,8 @@ impl Accumulator {
     }
 
     /// Only identified numeric/symbol-local input faults are isolated.
-    /// Unknown schema, capacity and infrastructure errors remain fatal.
+    /// Price-level capacity overflow isolates only that symbol-minute (see
+    /// `capacity_blocked_minute`); unknown schema and infrastructure errors remain fatal.
     pub fn ingest(&mut self, t: &Trade<'_>, recv: u64) -> Result<()> {
         ensure!(
             t.kind == "aggTrade" && t.market.unwrap_or(1) == 1,
@@ -673,6 +678,21 @@ impl Accumulator {
             self.partial_symbol(i);
             return Ok(());
         }
+        // Capacity-isolated symbol-minute: drop further trades for this minute
+        // only (bucket already marked partial); resume cleanly next minute.
+        if self.symbols[i].capacity_blocked_minute == Some(minute) {
+            self.symbols[i].last_id = Some(t.id);
+            self.symbols[i].last_seen_ms = Some(recv);
+            self.counts.accepted_ids += 1;
+            self.counts.processed += 1;
+            return Ok(());
+        }
+        if self.symbols[i]
+            .capacity_blocked_minute
+            .is_some_and(|m| minute > m)
+        {
+            self.symbols[i].capacity_blocked_minute = None;
+        }
         let spec = &self.specs[i];
         let p = units(t.price, spec.price_scale).map_err(|e| SymbolFault {
             reason_code: "price_precision",
@@ -733,7 +753,20 @@ impl Accumulator {
         if new && (b.levels.len() >= self.per_symbol_cap || self.bins >= self.global_cap) {
             self.counts.capacity_exceeded += 1;
             b.partial = true;
-            bail!("price-level capacity exceeded");
+            self.symbols[i].capacity_blocked_minute = Some(minute);
+            self.symbols[i].last_id = Some(t.id);
+            self.symbols[i].last_seen_ms = Some(recv);
+            self.counts.accepted_ids += 1;
+            self.counts.processed += 1;
+            eprintln!(
+                "capacity_exceeded symbol={} minute_ms={} levels={} bins={} trade_id={}",
+                spec.symbol,
+                minute,
+                b.levels.len(),
+                self.bins,
+                t.id
+            );
+            return Ok(());
         }
         let prev = b.levels.get(&p).copied().unwrap_or_default();
         let (buy, sell, level_buy, level_sell) = if t.buyer_maker {

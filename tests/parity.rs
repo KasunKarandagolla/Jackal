@@ -101,21 +101,28 @@ fn gaps_and_late() {
     assert_eq!(a.counts.late_after_seal, 1);
 }
 #[test]
-fn cap_no_silent_truncation() {
+fn cap_blocks_symbol_minute_not_shard() {
     let mut a = Accumulator::new(vec![spec("BTCUSDT")], 1, 10).unwrap();
     a.connected(M - 1);
     a.trade(&event(1, M + 10, "100", "0.125", false, "BTCUSDT"), M + 11)
         .unwrap();
-    assert!(a
-        .trade(
-            &event(2, M + 11, "100.01", "0.125", false, "BTCUSDT"),
-            M + 12
-        )
-        .is_err());
+    // Global cap (1 bin) reached: this trade is dropped, bucket partial, no error.
+    a.trade(&event(2, M + 11, "100.01", "0.125", false, "BTCUSDT"), M + 12)
+        .unwrap();
+    // Further trades in the same blocked minute are also dropped, not fatal.
+    a.trade(&event(3, M + 12, "100.02", "0.125", false, "BTCUSDT"), M + 13)
+        .unwrap();
+    assert_eq!(a.counts.accepted_ids, a.counts.processed);
     let row = &a.seal(M + 65000, false)[&M][0];
     assert_eq!(row.quality, "partial");
     assert_eq!(row.buy, 125);
     assert_eq!(a.counts.capacity_exceeded, 1);
+    // Next minute resumes cleanly and seals observed_contiguous.
+    a.trade(&event(4, M + 60010, "100", "0.125", false, "BTCUSDT"), M + 65001)
+        .unwrap();
+    let rows = a.seal(M + 125000, false);
+    assert_eq!(rows[&(M + 60000)][0].quality, "observed_contiguous");
+    assert_eq!(rows[&(M + 60000)][0].buy, 125);
 }
 #[test]
 fn disconnect_marks_partial() {
@@ -327,15 +334,17 @@ fn wide_executed_quantity_and_fault_isolation() {
 }
 
 #[test]
-fn quantity_precision_overflow_and_global_capacity_fail_closed() {
+fn quantity_precision_overflow_and_global_capacity_isolated() {
     let mut a=Accumulator::new(vec![Spec {qty_scale:16,..spec("BTCUSDT")},spec("ETHUSDT")],1,100).unwrap();
     a.connected(M-1);
     a.ingest(&event(1,M+1,"100","0.00000000000000001",false,"BTCUSDT"),M+2).unwrap();
     assert!(a.symbols[0].quarantine.as_ref().unwrap().contains("quantity: precision loss"));
     a.ingest(&event(1,M+1,"100","1",false,"ETHUSDT"),M+2).unwrap();
-    assert!(a.ingest(&event(2,M+2,"101","1",false,"ETHUSDT"),M+3).is_err());
+    // Global cap reached for ETH that minute: dropped + counted, not fatal, not quarantined.
+    a.ingest(&event(2,M+2,"101","1",false,"ETHUSDT"),M+3).unwrap();
     assert_eq!(a.counts.capacity_exceeded,1);
     assert!(a.symbols[1].quarantine.is_none());
+    assert_eq!(a.counts.accepted_ids, a.counts.processed + a.counts.late_after_seal);
 }
 
 #[test]

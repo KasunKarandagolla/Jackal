@@ -630,7 +630,7 @@ fn test_sync_fault_budget_and_continuation(work: &Path) -> Result<Value> {
     let rep1 = eng.run_once(&mut db, BASE_MS + 3 * FLOW_INTERVAL_MS)?;
     // Continuation fetched all 3 segments from shard 0 in ONE cycle while shard 1 returned 429!
     ensure!(rep1.shards[0].segments_accepted == 3, "continuation must pull all 3 segs, got {}", rep1.shards[0].segments_accepted);
-    ensure!(rep1.shards[1].error.as_deref() == Some("pull HTTP 429"), "shard 1 429 expected, got {:?}", rep1.shards[1].error);
+    ensure!(rep1.shards[1].error.as_deref().is_some_and(|e| e.starts_with("pull HTTP 429")), "shard 1 429 expected, got {:?}", rep1.shards[1].error);
     let bw_after_429 = budget::snapshot(&db.conn, &cfg.bandwidth, BASE_MS + 3 * FLOW_INTERVAL_MS)?;
     ensure!(bw_after_429.failed_24h_bytes > 0, "429 failed bytes must be accounted");
 
@@ -638,7 +638,7 @@ fn test_sync_fault_budget_and_continuation(work: &Path) -> Result<Value> {
     mode1.store(2, Ordering::Relaxed);
     let mut eng503 = SyncEngine::new(cfg.clone())?;
     let rep503 = eng503.run_once(&mut db, BASE_MS + 3 * FLOW_INTERVAL_MS + 10_000)?;
-    ensure!(rep503.shards[1].error.as_deref() == Some("pull HTTP 503"));
+    ensure!(rep503.shards[1].error.as_deref().is_some_and(|e| e.starts_with("pull HTTP 503")));
 
     // Corrupt SHA-256 on shard 1 (mode 4) -> rejected cleanly, 0 corrupt rows!
     mode1.store(4, Ordering::Relaxed);
