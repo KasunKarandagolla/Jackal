@@ -852,9 +852,78 @@ async fn main() -> Result<()> {
             counters.clone(),
         ),
     )?;
-    if env::var("ENABLE_LOAD_TEST").as_deref() == Ok("1")
-        || env::var("ENABLE_CONTINUOUS").as_deref() == Ok("1")
-    {
+    if env::var("ENABLE_CONTINUOUS").as_deref() == Ok("1") {
+        // Watchdog: a fatal run error (bad frame, journal IO, memory ceiling,
+        // capacity-class bail, ...) must not silently halt collection until a
+        // human redeploys. Restart the run on this same instance after a
+        // backoff (longer for access/rate-limit denials). The segment catalog
+        // on disk survives, so previously sealed segments stay servable and
+        // backfillable; each attempt is a fresh boot so per-boot counters
+        // stay monotonic. A clean Ok (lease end / shutdown) exits the loop.
+        let mut restart_count: u64 = 0;
+        loop {
+            let boot = generate_boot_id();
+            merge(
+                &state,
+                json!({
+                    "boot_id": boot,
+                    "restart_count": restart_count,
+                    "halt_reason": Value::Null,
+                }),
+            );
+            let result = match Settings::from_env() {
+                Ok(cfg) => {
+                    run(
+                        cfg,
+                        state.clone(),
+                        stop.clone(),
+                        boot,
+                        focus.clone(),
+                        catalog.clone(),
+                        counters.clone(),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(()) => break,
+                Err(e) => {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let reason = format!("{e:#}");
+                    let delay_s = if reason.contains("access_or_rate_limit") {
+                        300
+                    } else {
+                        30
+                    };
+                    restart_count += 1;
+                    merge(
+                        &state,
+                        json!({
+                            "phase": "halted",
+                            "halt_reason": reason,
+                            "restart_count": restart_count,
+                        }),
+                    );
+                    print_summary(&state);
+                    eprintln!(
+                        "collector watchdog: run halted, restarting in {delay_s}s (restart #{restart_count}): {reason}"
+                    );
+                    let mut waited = 0u64;
+                    while waited < delay_s * 2 && !stop.load(Ordering::Relaxed) {
+                        sleep(Duration::from_millis(500)).await;
+                        waited += 1;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+        }
+    } else if env::var("ENABLE_LOAD_TEST").as_deref() == Ok("1") {
+        // Finite load-test runs keep single-run, fail-visible behaviour.
         let result = match Settings::from_env() {
             Ok(cfg) => {
                 run(

@@ -74,6 +74,8 @@ pub fn build_v4_status(
         "journal": snap["journal"],
         "api": counters.snapshot(),
         "qualification_degraded": snap["qualification_degraded"],
+        "halt_reason": snap["halt_reason"],
+        "restart_count": snap["restart_count"],
         "production_routable": false,
     })
 }

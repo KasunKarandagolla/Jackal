@@ -317,9 +317,15 @@ impl SyncEngine {
         };
         if phase == "halted" || report_age_ms.is_some_and(|a| a > 900_000) {
             self.next_eligible_ms[ep.shard as usize] = ts_ms + 300_000;
+            let halt_reason = status_json["halt_reason"].as_str().unwrap_or("");
             rep.error = Some(format!(
-                "host_not_running phase={phase} report_age_ms={}",
-                report_age_ms.map(|a| a.to_string()).unwrap_or_else(|| "?".into())
+                "host_not_running phase={phase} report_age_ms={}{}",
+                report_age_ms.map(|a| a.to_string()).unwrap_or_else(|| "?".into()),
+                if halt_reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" halt_reason={}", &halt_reason[..halt_reason.len().min(160)])
+                }
             ));
             return rep;
         }
