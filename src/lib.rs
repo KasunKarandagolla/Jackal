@@ -678,14 +678,25 @@ impl Accumulator {
             self.partial_symbol(i);
             return Ok(());
         }
-        // Capacity-isolated symbol-minute: drop further trades for this minute
-        // only (bucket already marked partial); resume cleanly next minute.
+        // Capacity-isolated symbol-minute: trades at NEW price levels are
+        // dropped for this minute only (bucket already marked partial), but
+        // trades at already-known levels need no new bin and are accepted
+        // exactly via the normal path below. Unparseable prices fall through
+        // so the usual SymbolFault quarantine handling still applies.
         if self.symbols[i].capacity_blocked_minute == Some(minute) {
-            self.symbols[i].last_id = Some(t.id);
-            self.symbols[i].last_seen_ms = Some(recv);
-            self.counts.accepted_ids += 1;
-            self.counts.processed += 1;
-            return Ok(());
+            let price_scale = self.specs[i].price_scale;
+            let known_level = units(t.price, price_scale).is_ok_and(|p| {
+                self.active
+                    .get(&(i, minute))
+                    .is_some_and(|b| b.levels.contains_key(&p))
+            });
+            if !known_level && units(t.price, price_scale).is_ok() {
+                self.symbols[i].last_id = Some(t.id);
+                self.symbols[i].last_seen_ms = Some(recv);
+                self.counts.accepted_ids += 1;
+                self.counts.processed += 1;
+                return Ok(());
+            }
         }
         if self.symbols[i]
             .capacity_blocked_minute

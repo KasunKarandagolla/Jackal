@@ -125,6 +125,121 @@ fn cap_blocks_symbol_minute_not_shard() {
     assert_eq!(rows[&(M + 60000)][0].buy, 125);
 }
 #[test]
+fn capacity_isolation_ingest_known_levels_and_other_symbol_exact() {
+    // Per-symbol cap 4: BTC blocks at the 5th distinct price in minute M.
+    // Trades at already-known levels during the blocked minute need no new
+    // bin and must still be counted exactly; the other symbol is untouched;
+    // both symbols seal observed_contiguous again in the next minute.
+    let mut a = Accumulator::new(vec![spec("BTCUSDT"), spec("ETHUSDT")], 10_000, 4).unwrap();
+    a.connected(M - 1);
+    // Priming trades in the previous minute establish per-symbol epochs so
+    // minute M rows can seal observed_contiguous (first-ever minute is
+    // legitimately partial by design).
+    a.ingest(&event(1, M - 60000 + 10, "99.00", "0.125", false, "BTCUSDT"), M - 59990)
+        .unwrap();
+    a.ingest(&event(1, M - 60000 + 10, "199.00", "1", false, "ETHUSDT"), M - 59990)
+        .unwrap();
+    for (id, p) in [(2u64, "100.00"), (3, "100.01"), (4, "100.02"), (5, "100.03")] {
+        a.ingest(&event(id, M + 10 + id, p, "0.125", false, "BTCUSDT"), M + 20 + id)
+            .unwrap();
+    }
+    // 5th distinct price: capacity trigger, dropped, not fatal, not quarantined.
+    a.ingest(&event(6, M + 15, "100.04", "0.125", false, "BTCUSDT"), M + 25)
+        .unwrap();
+    // Trade at an already-known level: accepted exactly (no new bin).
+    a.ingest(&event(7, M + 16, "100.01", "0.125", false, "BTCUSDT"), M + 26)
+        .unwrap();
+    // New level again: still dropped while blocked.
+    a.ingest(&event(8, M + 17, "100.05", "0.125", false, "BTCUSDT"), M + 27)
+        .unwrap();
+    // Other symbol in the same minute: completely unaffected.
+    for (id, p) in [(2u64, "200.00"), (3, "200.01"), (4, "200.00")] {
+        a.ingest(&event(id, M + 10 + id, p, "1", false, "ETHUSDT"), M + 20 + id)
+            .unwrap();
+    }
+    let rows = a.seal(M + 65000, false);
+    let btc = &rows[&M][0];
+    let eth = &rows[&M][1];
+    assert_eq!(btc.symbol, "BTCUSDT");
+    assert_eq!(btc.quality, "partial");
+    assert_eq!(btc.levels.len(), 4);
+    assert_eq!(btc.count, 5); // ids 2-5 plus the known-level id 7; 6 and 8 dropped
+    assert_eq!(btc.buy, 625);
+    assert_eq!(btc.high, 10003); // dropped 100.04/100.05 extremes are absent, flagged partial
+    assert_eq!(btc.low, 10000);
+    // Included-subset conservation: level sums equal row totals exactly.
+    assert_eq!(btc.levels.iter().map(|l| l.1).sum::<u128>(), btc.buy);
+    assert_eq!(btc.levels.iter().map(|l| l.2).sum::<u128>(), btc.sell);
+    assert_eq!(btc.levels.iter().map(|l| l.3).sum::<u64>(), btc.count);
+    assert_eq!(eth.symbol, "ETHUSDT");
+    assert_eq!(eth.quality, "observed_contiguous");
+    assert_eq!(eth.count, 3);
+    assert_eq!(eth.buy, 3000);
+    assert_eq!(eth.levels.len(), 2);
+    assert_eq!(a.counts.capacity_exceeded, 1);
+    assert_eq!(a.counts.rejected_trades, 0);
+    assert_eq!(a.counts.quarantined_frames, 0);
+    assert_eq!(a.counts.accepted_ids, a.counts.processed);
+    assert!(a.symbols.iter().all(|s| s.quarantine.is_none()));
+    // Next minute: both symbols recover to exact observed_contiguous rows.
+    a.ingest(&event(9, M + 60010, "100.00", "0.125", false, "BTCUSDT"), M + 65001)
+        .unwrap();
+    a.ingest(&event(5, M + 60010, "200.01", "1", false, "ETHUSDT"), M + 65001)
+        .unwrap();
+    let rows = a.seal(M + 125000, false);
+    assert_eq!(rows[&(M + 60000)][0].quality, "observed_contiguous");
+    assert_eq!(rows[&(M + 60000)][0].count, 1);
+    assert_eq!(rows[&(M + 60000)][0].buy, 125);
+    assert_eq!(rows[&(M + 60000)][1].quality, "observed_contiguous");
+    assert_eq!(rows[&(M + 60000)][1].buy, 1000);
+}
+#[test]
+fn capacity_isolation_at_production_cap_5000() {
+    // Production bounds: global 100_000 bins, per-symbol 5_000 levels.
+    // 5,100 distinct BTC prices in one minute must block only BTC's new
+    // levels (partial row, 5,000 levels retained), never halt the shard,
+    // and leave ETH's same-minute row exact.
+    let mut a = Accumulator::new(vec![spec("BTCUSDT"), spec("ETHUSDT")], 100_000, 5_000).unwrap();
+    a.connected(M - 1);
+    // Priming trades (previous minute) so minute M can seal contiguous.
+    a.ingest(&event(1, M - 60000 + 10, "99.00", "0.001", false, "BTCUSDT"), M - 59990)
+        .unwrap();
+    a.ingest(&event(1, M - 60000 + 10, "199.00", "1", false, "ETHUSDT"), M - 59990)
+        .unwrap();
+    let mut eth_id = 1u64;
+    for i in 0..5100u64 {
+        let p = format!("{}.{:02}", 100 + i / 100, i % 100);
+        a.ingest(
+            &event(i + 2, M + 1000 + i, &p, "0.001", false, "BTCUSDT"),
+            M + 2000 + i,
+        )
+        .unwrap();
+        if i % 100 == 0 {
+            eth_id += 1;
+            a.ingest(
+                &event(eth_id, M + 1000 + i, "200.00", "1", false, "ETHUSDT"),
+                M + 2000 + i,
+            )
+            .unwrap();
+        }
+    }
+    // Known-level BTC trade after the blocked stretch: accepted exactly.
+    a.ingest(&event(5102, M + 9000, "100.00", "0.001", false, "BTCUSDT"), M + 9100)
+        .unwrap();
+    let rows = a.seal(M + 65000, false);
+    let btc = &rows[&M][0];
+    let eth = &rows[&M][1];
+    assert_eq!(btc.quality, "partial");
+    assert_eq!(btc.levels.len(), 5000);
+    assert_eq!(btc.count, 5001);
+    assert_eq!(btc.levels.iter().map(|l| l.3).sum::<u64>(), btc.count);
+    assert_eq!(eth.quality, "observed_contiguous");
+    assert_eq!(eth.count, eth_id - 1); // priming trade was in the previous minute
+    assert_eq!(a.counts.capacity_exceeded, 1);
+    assert_eq!(a.counts.accepted_ids, a.counts.processed + a.counts.late_after_seal);
+    assert!(a.symbols.iter().all(|s| s.quarantine.is_none()));
+}
+#[test]
 fn disconnect_marks_partial() {
     let mut a = Accumulator::new(vec![spec("BTCUSDT")], 100, 100).unwrap();
     a.connected(M - 1);
